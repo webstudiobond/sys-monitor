@@ -79,8 +79,15 @@ func TestLoadFileShippedExampleStaysValid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the shipped example must stay loadable: %v", err)
 	}
-	if len(cfg.Channels) != 4 || cfg.Routing.Default == nil || cfg.Routing.Audit == nil {
-		t.Fatalf("expected the example to demonstrate named channels and routing: %+v", cfg)
+	if len(cfg.Channels) != 6 {
+		t.Fatalf("expected the example to demonstrate six channels, got %+v", cfg.Channels)
+	}
+	assertExampleRouting(t, cfg.Routing)
+	if len(cfg.Disk.Mounts) != 3 || cfg.Disk.Mounts[2].Path != "/var" || cfg.Disk.Mounts[2].ThresholdPct != 0 {
+		t.Fatalf("unexpected example disk settings: %+v", cfg.Disk)
+	}
+	if len(cfg.Units.Watch) != 2 {
+		t.Fatalf("unexpected example units settings: %+v", cfg.Units)
 	}
 	if cfg.Load.CheckInterval != defaultCheckInterval || cfg.Load.Cooldown != defaultLoadCooldown || cfg.Load.Threshold != 4 {
 		t.Fatalf("unexpected example load settings: %+v", cfg.Load)
@@ -89,6 +96,27 @@ func TestLoadFileShippedExampleStaysValid(t *testing.T) {
 		t.Fatalf("expected a disabled repeat window, got %+v", cfg.Audit)
 	}
 	assertExampleWhitelist(t, cfg.Audit.Whitelist)
+}
+
+func assertExampleRouting(t *testing.T, routing RoutingConfig) {
+	t.Helper()
+
+	rules := []struct {
+		rule *RouteRule
+		name string
+	}{
+		{name: "default", rule: routing.Default},
+		{name: "audit", rule: routing.Audit},
+		{name: "load", rule: routing.Load},
+		{name: "disk", rule: routing.Disk},
+		{name: "units", rule: routing.Units},
+		{name: "healthcheck", rule: routing.Healthcheck},
+	}
+	for _, tc := range rules {
+		if tc.rule == nil {
+			t.Fatalf("expected example routing.%s to be configured", tc.name)
+		}
+	}
 }
 
 func assertExampleWhitelist(t *testing.T, rules []WhitelistRule) {
