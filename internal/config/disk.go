@@ -1,0 +1,159 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"path"
+	"slices"
+	"strings"
+	"time"
+)
+
+const (
+	defaultDiskCheckInterval  = 5 * time.Minute
+	minDiskCheckInterval      = time.Minute
+	defaultDiskCooldown       = 6 * time.Hour
+	defaultDiskEscalationStep = 5
+	minDiskEscalationStep     = 1
+	maxDiskEscalationStep     = 50
+	maxDiskMounts             = 8
+	minDiskThresholdPct       = 1
+	maxDiskThresholdPct       = 99
+)
+
+type fileDisk struct {
+	EscalationStepPct *int            `json:"escalation_step_pct"`
+	CheckInterval     string          `json:"check_interval"`
+	Cooldown          string          `json:"cooldown"`
+	Mounts            []fileDiskMount `json:"mounts"`
+}
+
+type fileDiskMount struct {
+	ThresholdPct *int   `json:"threshold_pct"`
+	Path         string `json:"path"`
+}
+
+func buildDisk(raw *fileDisk) (DiskConfig, error) {
+	if raw == nil {
+		return DiskConfig{
+			CheckInterval:     defaultDiskCheckInterval,
+			Cooldown:          defaultDiskCooldown,
+			EscalationStepPct: defaultDiskEscalationStep,
+			Mounts:            []DiskMountConfig{{Path: "/"}},
+		}, nil
+	}
+
+	interval, err := parseDiskCheckInterval(raw.CheckInterval)
+	if err != nil {
+		return DiskConfig{}, err
+	}
+	cooldown, err := parseDiskCooldown(raw.Cooldown)
+	if err != nil {
+		return DiskConfig{}, err
+	}
+	step, err := parseDiskEscalationStep(raw.EscalationStepPct)
+	if err != nil {
+		return DiskConfig{}, err
+	}
+	mounts, err := parseDiskMounts(raw.Mounts)
+	if err != nil {
+		return DiskConfig{}, err
+	}
+
+	return DiskConfig{
+		Mounts:            mounts,
+		CheckInterval:     interval,
+		Cooldown:          cooldown,
+		EscalationStepPct: step,
+	}, nil
+}
+
+func parseDiskCheckInterval(raw string) (time.Duration, error) {
+	if raw == "" {
+		return defaultDiskCheckInterval, nil
+	}
+	parsed, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("disk.check_interval: %w", err)
+	}
+	if parsed < minDiskCheckInterval {
+		return 0, fmt.Errorf("disk.check_interval must be at least %s", minDiskCheckInterval)
+	}
+	return parsed, nil
+}
+
+func parseDiskCooldown(raw string) (time.Duration, error) {
+	if raw == "" {
+		return defaultDiskCooldown, nil
+	}
+	parsed, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("disk.cooldown: %w", err)
+	}
+	if parsed < 0 {
+		return 0, errors.New("disk.cooldown must not be negative")
+	}
+	return parsed, nil
+}
+
+func parseDiskEscalationStep(raw *int) (int, error) {
+	if raw == nil {
+		return defaultDiskEscalationStep, nil
+	}
+	if *raw < minDiskEscalationStep || *raw > maxDiskEscalationStep {
+		return 0, fmt.Errorf("disk.escalation_step_pct must be between %d and %d", minDiskEscalationStep, maxDiskEscalationStep)
+	}
+	return *raw, nil
+}
+
+func parseDiskMounts(raw []fileDiskMount) ([]DiskMountConfig, error) {
+	if len(raw) == 0 {
+		return nil, errors.New("disk.mounts must contain at least one mount")
+	}
+	if len(raw) > maxDiskMounts {
+		return nil, fmt.Errorf("disk.mounts must contain at most %d mounts", maxDiskMounts)
+	}
+
+	mounts := make([]DiskMountConfig, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for i, entry := range raw {
+		mountPath, err := validateMountPath(entry.Path)
+		if err != nil {
+			return nil, fmt.Errorf("disk.mounts[%d].path: %w", i, err)
+		}
+		if _, dup := seen[mountPath]; dup {
+			return nil, fmt.Errorf("disk.mounts[%d].path duplicates %q", i, mountPath)
+		}
+		seen[mountPath] = struct{}{}
+
+		thresholdPct := 0
+		if entry.ThresholdPct != nil {
+			if *entry.ThresholdPct < minDiskThresholdPct || *entry.ThresholdPct > maxDiskThresholdPct {
+				return nil, fmt.Errorf("disk.mounts[%d].threshold_pct must be between %d and %d or omitted to disable alerts", i, minDiskThresholdPct, maxDiskThresholdPct)
+			}
+			thresholdPct = *entry.ThresholdPct
+		}
+		mounts = append(mounts, DiskMountConfig{Path: mountPath, ThresholdPct: thresholdPct})
+	}
+	return mounts, nil
+}
+
+func validateMountPath(raw string) (string, error) {
+	if raw == "" {
+		return "", errors.New("must not be empty")
+	}
+	for i := range len(raw) {
+		b := raw[i]
+		if b < 0x20 || b == 0x7f {
+			return "", errors.New("must not contain control characters")
+		}
+	}
+	if !strings.HasPrefix(raw, "/") {
+		return "", errors.New("must be an absolute path")
+	}
+	cleaned := path.Clean(raw)
+	if raw != cleaned || slices.Contains(strings.Split(cleaned, "/"), "..") {
+		return "", errors.New("must be a clean canonical path")
+	}
+	return cleaned, nil
+}

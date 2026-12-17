@@ -1,0 +1,167 @@
+// Package config loads the sys-monitor configuration and refuses settings stored outside a root-private directory.
+package config
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const (
+	defaultCheckInterval = 25 * time.Second
+	minCheckInterval     = 5 * time.Second
+	defaultLoadCooldown  = time.Minute
+	defaultConfigDir     = "/etc/sys-monitor"
+	defaultConfigFile    = "config.json"
+	credentialEnvVar     = "CREDENTIALS_DIRECTORY"
+	credentialRootPrefix = "/run/credentials"
+	credentialConfigFile = "config"
+)
+
+// Supported notification channel types accepted in configuration.
+const (
+	ChannelTypeTelegram = "telegram"
+	ChannelTypeMatrix   = "matrix"
+	ChannelTypeNtfy     = "ntfy"
+)
+
+var (
+	configDir          = defaultConfigDir
+	credentialRoot     = credentialRootPrefix
+	currentEffectiveID = os.Geteuid
+)
+
+// Config holds the validated runtime settings of the daemon.
+type Config struct {
+	Routing    RoutingConfig
+	ServerName string
+	Channels   []ChannelConfig
+	Audit      AuditConfig
+	Units      UnitsConfig
+	Disk       DiskConfig
+	Load       LoadConfig
+}
+
+// UnitsConfig keeps the settings of watched systemd unit failure monitoring.
+type UnitsConfig struct {
+	Watch         []string
+	CheckInterval time.Duration
+}
+
+// DiskConfig keeps the settings of filesystem usage display and low-space alerting.
+type DiskConfig struct {
+	Mounts            []DiskMountConfig
+	CheckInterval     time.Duration
+	Cooldown          time.Duration
+	EscalationStepPct int
+}
+
+// DiskMountConfig defines one monitored filesystem mountpoint and its optional alert threshold.
+type DiskMountConfig struct {
+	Path         string
+	ThresholdPct int
+}
+
+// LoadConfig keeps the settings of the high load monitor.
+type LoadConfig struct {
+	CheckInterval time.Duration
+	Cooldown      time.Duration
+	Threshold     float64
+}
+
+// AuditConfig keeps the settings of the SSH login monitor.
+type AuditConfig struct {
+	Whitelist    []WhitelistRule
+	RepeatWindow time.Duration
+}
+
+// ChannelConfig describes one named notification destination.
+type ChannelConfig struct {
+	Telegram TelegramConfig
+	Matrix   MatrixConfig
+	Name     string
+	Type     string
+	Ntfy     NtfyConfig
+}
+
+// TelegramConfig holds the Telegram Bot API credentials.
+type TelegramConfig struct {
+	BotToken string
+	ChatID   string
+}
+
+// MatrixConfig holds the homeserver coordinates.
+type MatrixConfig struct {
+	URL               string
+	RoomID            string
+	AccessToken       string
+	AllowInsecureHTTP bool
+}
+
+// NtfyConfig holds the topic coordinates.
+type NtfyConfig struct {
+	URL               string
+	Topic             string
+	Token             string
+	AllowInsecureHTTP bool
+}
+
+// RoutingConfig defines optional per-category delivery, escalation, and fallback rules.
+type RoutingConfig struct {
+	Default     *RouteRule
+	Audit       *RouteRule
+	Load        *RouteRule
+	Disk        *RouteRule
+	Units       *RouteRule
+	Healthcheck *RouteRule
+}
+
+// RouteRule defines primary, escalated, and fallback channel names for one alert category.
+type RouteRule struct {
+	Escalate *EscalationRule
+	Channels []string
+	Fallback []string
+}
+
+// EscalationRule adds channels when a category fires repeatedly within a time window.
+type EscalationRule struct {
+	Channels []string
+	Window   time.Duration
+	After    int
+}
+
+// Load reads and validates the configuration from systemd credentials when running unprivileged or from the default directory.
+func Load(ctx context.Context) (*Config, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("context canceled before loading config: %w", err)
+	}
+	if currentEffectiveID() != 0 {
+		if credDir := os.Getenv(credentialEnvVar); credDir != "" {
+			return loadCredentialFromDir(credDir)
+		}
+	}
+	return loadFromDir(ctx, configDir)
+}
+
+func loadCredentialFromDir(rawDir string) (*Config, error) {
+	if rawDir == "" || strings.ContainsRune(rawDir, 0) || !filepath.IsAbs(rawDir) {
+		return nil, fmt.Errorf("credential directory %q is invalid", rawDir)
+	}
+	root := filepath.Clean(credentialRoot)
+	cleanDir := filepath.Clean(rawDir)
+	rel, err := filepath.Rel(root, cleanDir)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, "..") || strings.ContainsRune(rel, filepath.Separator) {
+		return nil, fmt.Errorf("credential directory %q must be directly under %q", cleanDir, root)
+	}
+	return loadFileFromDirWithPolicy(cleanDir, credentialConfigFile, credentialTrustPolicy)
+}
+
+func loadFromDir(ctx context.Context, baseDir string) (*Config, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("context canceled before loading config: %w", err)
+	}
+	return loadFileFromDir(baseDir, defaultConfigFile)
+}

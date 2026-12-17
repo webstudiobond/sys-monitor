@@ -1,0 +1,363 @@
+package state
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"io/fs"
+	"maps"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+var savedFixture = State{
+	Cursor:      "s=5f1a;i=4c2;b=9d3;m=1a2;t=5e7;x=3c4",
+	SavedAt:     time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC),
+	FailedUnits: map[string]string{"bro-full.service": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+}
+
+func isZeroState(current State) bool {
+	return current.Cursor == "" && current.SavedAt.IsZero() && len(current.FailedUnits) == 0
+}
+
+func TestLoadYieldsFreshStateWithoutFile(t *testing.T) {
+	t.Parallel()
+
+	current, err := Load(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil || !isZeroState(current) {
+		t.Fatalf("expected a fresh state, got %+v, %v", current, err)
+	}
+}
+
+func TestSaveThenLoadRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := Save(path, savedFixture); err != nil {
+		t.Fatalf("save state: %v", err)
+	}
+
+	current, err := Load(path)
+	if err != nil || !current.SavedAt.Equal(savedFixture.SavedAt) || current.Cursor != savedFixture.Cursor || !maps.Equal(current.FailedUnits, savedFixture.FailedUnits) {
+		t.Fatalf("expected %+v, got %+v, %v", savedFixture, current, err)
+	}
+}
+
+func TestSaveReplacesPreviousState(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "state.json")
+	for _, cursor := range []string{"first", "second-position"} {
+		if err := Save(path, State{Cursor: cursor}); err != nil {
+			t.Fatalf("save state: %v", err)
+		}
+	}
+
+	current, err := Load(path)
+	if err != nil || current.Cursor != "second-position" {
+		t.Fatalf("expected the last write to win, got %+v, %v", current, err)
+	}
+}
+
+func TestSaveKeepsStateOwnerOnly(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := Save(path, savedFixture); err != nil {
+		t.Fatalf("save state: %v", err)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat state: %v", err)
+	}
+	if got := info.Mode().Perm(); got != fileMode {
+		t.Fatalf("expected mode %o, got %o", fileMode, got)
+	}
+}
+
+func TestSaveFailsWithoutDirectory(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "absent", "state.json")
+	if err := Save(path, savedFixture); err == nil {
+		t.Fatal("expected the missing state directory to surface")
+	}
+}
+
+func TestSaveRejectsUnrepresentableTime(t *testing.T) {
+	t.Parallel()
+
+	unrepresentable := State{SavedAt: time.Date(10000, time.January, 1, 0, 0, 0, 0, time.UTC)}
+	if err := Save(filepath.Join(t.TempDir(), "state.json"), unrepresentable); err == nil {
+		t.Fatal("expected a year outside the JSON range to surface")
+	}
+}
+
+func TestLoadRejectsBrokenState(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{name: "truncated json", raw: `{"cursor":"`},
+		{name: "wrong field type", raw: `{"cursor":17}`},
+		{name: "empty file", raw: ""},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			path := filepath.Join(t.TempDir(), "state.json")
+			if err := os.WriteFile(path, []byte(tc.raw), fileMode); err != nil {
+				t.Fatalf("write state: %v", err)
+			}
+			if _, err := Load(path); err == nil || errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("expected the broken state to surface, got %v", err)
+			}
+		})
+	}
+}
+
+func TestLoadYieldsFreshStateWithoutDirectory(t *testing.T) {
+	t.Parallel()
+
+	current, err := Load(filepath.Join(t.TempDir(), "absent", "state.json"))
+	if err != nil || !isZeroState(current) {
+		t.Fatalf("expected a fresh state without directory, got %+v, %v", current, err)
+	}
+}
+
+func TestLoadFailsWhenParentIsNotADirectory(t *testing.T) {
+	t.Parallel()
+
+	filePath := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(filePath, []byte("x"), fileMode); err != nil {
+		t.Fatalf("write marker file: %v", err)
+	}
+	if _, err := Load(filepath.Join(filePath, "state.json")); err == nil || errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("expected directory open failure, got %v", err)
+	}
+}
+
+func TestLoadRejectsOversizedState(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "state.json")
+	oversized := bytes.Repeat([]byte(" "), maxStateSize+1)
+	if err := os.WriteFile(path, oversized, fileMode); err != nil {
+		t.Fatalf("write oversized state: %v", err)
+	}
+	err := func() error {
+		_, loadErr := Load(path)
+		return loadErr
+	}()
+	if err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		t.Fatalf("expected oversized state error, got %v", err)
+	}
+}
+
+func TestLoadSurfacesStateReadFailure(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "state.json"), fileMode); err != nil {
+		t.Fatalf("create state directory: %v", err)
+	}
+
+	_, err := Load(filepath.Join(dir, "state.json"))
+	if err == nil || errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), "read state file") {
+		t.Fatalf("expected the unreadable state to surface, got %v", err)
+	}
+}
+
+func TestLoadAcceptsRelativePath(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+
+	if err := Save("state.json", savedFixture); err != nil {
+		t.Fatalf("save state: %v", err)
+	}
+	current, err := Load("state.json")
+	if err != nil || current.Cursor != savedFixture.Cursor {
+		t.Fatalf("expected %+v, got %+v, %v", savedFixture, current, err)
+	}
+}
+
+func TestUpdatePreservesUntouchedFields(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "state.json")
+	savedAt := time.Date(2026, time.April, 2, 10, 0, 0, 0, time.UTC)
+
+	if err := Update(path, func(current *State) {
+		current.Cursor = "cursor-initial"
+		current.SavedAt = savedAt
+	}); err != nil {
+		t.Fatalf("update cursor: %v", err)
+	}
+
+	if err := Update(path, func(current *State) {
+		current.FailedUnits = map[string]string{"docker.service": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+	}); err != nil {
+		t.Fatalf("update failed units: %v", err)
+	}
+
+	if err := Update(path, func(current *State) {
+		current.Cursor = "cursor-next"
+		current.SavedAt = savedAt.Add(time.Minute)
+	}); err != nil {
+		t.Fatalf("update cursor again: %v", err)
+	}
+
+	current, err := Load(path)
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if current.Cursor != "cursor-next" || !current.SavedAt.Equal(savedAt.Add(time.Minute)) {
+		t.Fatalf("expected updated cursor/savedAt, got %+v", current)
+	}
+	if current.FailedUnits["docker.service"] != "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" {
+		t.Fatalf("expected FailedUnits to be preserved, got %+v", current.FailedUnits)
+	}
+}
+
+func TestUpdateConcurrentSerializesFields(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "state.json")
+	savedAt := time.Date(2026, time.May, 3, 8, 30, 0, 0, time.UTC)
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 25 {
+			if err := Update(path, func(current *State) {
+				current.Cursor = "concurrent-cursor"
+				current.SavedAt = savedAt
+			}); err != nil {
+				t.Errorf("concurrent cursor update: %v", err)
+			}
+		}
+	})
+	wg.Go(func() {
+		for range 25 {
+			if err := Update(path, func(current *State) {
+				current.FailedUnits = map[string]string{"app.service": "cccccccccccccccccccccccccccccccc"}
+			}); err != nil {
+				t.Errorf("concurrent unit update: %v", err)
+			}
+		}
+	})
+	wg.Wait()
+
+	current, err := Load(path)
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if current.Cursor != "concurrent-cursor" || current.FailedUnits["app.service"] != "cccccccccccccccccccccccccccccccc" {
+		t.Fatalf("expected both concurrent updates to persist, got %+v", current)
+	}
+}
+
+func TestUpdateSelfHealsCorruptStateAndFailsOnInvalidParent(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	if err := os.WriteFile(path, []byte("{corrupt"), fileMode); err != nil {
+		t.Fatalf("write corrupt state: %v", err)
+	}
+	if err := Update(path, func(current *State) {
+		current.FailedUnits = map[string]string{"recovered.service": "dddddddddddddddddddddddddddddddd"}
+	}); err != nil {
+		t.Fatalf("expected Update to heal corrupt state, got %v", err)
+	}
+	healed, err := Load(path)
+	if err != nil || healed.FailedUnits["recovered.service"] != "dddddddddddddddddddddddddddddddd" {
+		t.Fatalf("expected healed state, got %+v, %v", healed, err)
+	}
+
+	notDir := filepath.Join(dir, "not-a-dir")
+	if err := os.WriteFile(notDir, []byte("x"), fileMode); err != nil {
+		t.Fatalf("write marker file: %v", err)
+	}
+	if err := Update(filepath.Join(notDir, "state.json"), nil); err == nil {
+		t.Fatal("expected invalid parent error from Update")
+	}
+}
+
+type stateReadCloser struct {
+	reader   io.Reader
+	closeErr error
+}
+
+func (s *stateReadCloser) Read(p []byte) (int, error) {
+	return s.reader.Read(p)
+}
+
+func (s *stateReadCloser) Close() error {
+	return s.closeErr
+}
+
+type stateFailingReader struct {
+	err error
+}
+
+func (r stateFailingReader) Read([]byte) (int, error) {
+	return 0, r.err
+}
+
+func TestReadBoundedHandlesReadCloseAndLimitErrors(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		rc      io.ReadCloser
+		want    string
+		wantErr string
+	}{
+		{
+			name: "valid content",
+			rc:   &stateReadCloser{reader: strings.NewReader(`{"a":1}`)},
+			want: `{"a":1}`,
+		},
+		{
+			name:    "read failure",
+			rc:      &stateReadCloser{reader: stateFailingReader{err: errors.New("state read boom")}},
+			wantErr: "read state file: state read boom",
+		},
+		{
+			name:    "close failure",
+			rc:      &stateReadCloser{reader: strings.NewReader("{}"), closeErr: errors.New("state close boom")},
+			wantErr: "close state file: state close boom",
+		},
+		{
+			name:    "exceeds limit",
+			rc:      &stateReadCloser{reader: strings.NewReader("12345678901")},
+			wantErr: "exceeds maximum size",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := readBounded(tc.rc, 10)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil || string(got) != tc.want {
+				t.Fatalf("expected %q without error, got %q, %v", tc.want, got, err)
+			}
+		})
+	}
+}

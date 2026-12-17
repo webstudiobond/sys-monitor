@@ -1,0 +1,76 @@
+# yaml-language-server: $schema=https://nfpm.goreleaser.com/schema.json
+name: "sys-monitor"
+arch: "${ARCH}"
+platform: "linux"
+version: "${VERSION}"
+section: "admin"
+priority: "optional"
+maintainer: "underhax <https://github.com/underhax>"
+description: "SSH login and high load monitor with Telegram, Matrix, and ntfy notifications"
+homepage: "https://github.com/webstudiobond/sys-monitor"
+license: "MIT"
+
+deb:
+  predepends:
+    - passwd
+
+depends:
+  - systemd
+  - passwd
+
+contents:
+  - src: ./sys-monitor
+    dst: /usr/bin/sys-monitor
+    file_info:
+      owner: root
+      group: sys-monitor
+      mode: 0550
+
+  - dst: /etc/sys-monitor
+    type: dir
+    file_info:
+      mode: 0700
+
+  - src: ./etc/systemd/system/sys-monitor.service
+    dst: /etc/systemd/system/sys-monitor.service
+    type: "config|noreplace"
+    file_info:
+      mode: 0400
+
+  - src: ./etc/systemd/system/sys-monitor-health.service
+    dst: /etc/systemd/system/sys-monitor-health.service
+    type: "config|noreplace"
+    file_info:
+      mode: 0400
+
+  - src: ./etc/systemd/system/sys-monitor-health.timer
+    dst: /etc/systemd/system/sys-monitor-health.timer
+    type: "config|noreplace"
+    file_info:
+      mode: 0400
+
+  - dst: /usr/share/doc/sys-monitor/examples
+    type: dir
+    file_info:
+      mode: 0700
+
+  - dst: /usr/share/doc/sys-monitor/examples/etc
+    type: dir
+    file_info:
+      mode: 0700
+
+  - dst: /usr/share/doc/sys-monitor/examples/etc/sys-monitor
+    type: dir
+    file_info:
+      mode: 0700
+
+  - src: ./examples/etc/sys-monitor/config.json
+    dst: /usr/share/doc/sys-monitor/examples/etc/sys-monitor/config.json
+    file_info:
+      mode: 0400
+
+scripts:
+  preinstall: ./scripts/preinstall.sh
+  postinstall: ./scripts/postinstall.sh
+  preremove: ./scripts/preremove.sh
+  postremove: ./scripts/postremove.sh

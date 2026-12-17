@@ -1,0 +1,347 @@
+package config
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestLoadFileAppliesDefaults(t *testing.T) {
+	t.Parallel()
+
+	body := `{"server_name": "  srv-minimal  ", "load": {"threshold": 2}, ` +
+		`"channels": {"tg": {"type": "telegram", "bot_token": "987654321:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "chat_id": "42"}}}`
+	dir := writeTrustedConfig(t, body)
+
+	cfg, err := loadFromDir(t.Context(), dir)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if cfg.ServerName != "srv-minimal" || cfg.Load.CheckInterval != defaultCheckInterval || cfg.Load.Cooldown != defaultLoadCooldown || cfg.Load.Threshold != 2 {
+		t.Fatalf("unexpected defaults: %+v", cfg)
+	}
+	if cfg.Audit.RepeatWindow != 0 || len(cfg.Audit.Whitelist) != 0 {
+		t.Fatalf("expected a disabled repeat window and an empty whitelist, got %+v", cfg.Audit)
+	}
+	if len(cfg.Channels) != 1 || cfg.Channels[0].Name != "tg" || cfg.Channels[0].Telegram.ChatID != "42" {
+		t.Fatalf("unexpected channels: %+v", cfg.Channels)
+	}
+}
+
+func TestLoadFileRequiresNotifier(t *testing.T) {
+	t.Parallel()
+
+	dir := writeTrustedConfig(t, `{"server_name": "srv-alone", "load": {"threshold": 2.5}}`)
+
+	_, err := loadFromDir(t.Context(), dir)
+	if err == nil || !errors.Is(err, errNoChannels) {
+		t.Fatalf("expected missing notifier error, got %v", err)
+	}
+}
+
+func TestLoadFileParsesFingerprintRule(t *testing.T) {
+	t.Parallel()
+
+	fingerprint := fakeFingerprint("laptop key")
+	body := `{"server_name": "srv-keys", "load": {"threshold": 1.5}, "audit": {"repeat_window": "0s", ` +
+		`"whitelist": [{"fingerprint": "` + fingerprint + `"}]}, ` +
+		`"channels": {"primary": {"type": "ntfy", "url": "https://ntfy.example.net", "topic": "srv_keys"}}}`
+	dir := writeTrustedConfig(t, body)
+
+	cfg, err := loadFromDir(t.Context(), dir)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if len(cfg.Audit.Whitelist) != 1 || cfg.Audit.Whitelist[0].Fingerprint != fingerprint {
+		t.Fatalf("expected the fingerprint rule to be parsed, got %+v", cfg.Audit.Whitelist)
+	}
+	if cfg.Audit.Whitelist[0].User != "" || cfg.Audit.Whitelist[0].Prefix.IsValid() {
+		t.Fatalf("expected a fingerprint-only rule, got %+v", cfg.Audit.Whitelist[0])
+	}
+}
+
+func TestLoadFileShippedExampleStaysValid(t *testing.T) {
+	t.Parallel()
+
+	example := os.DirFS(filepath.Join("..", "..", "examples", "etc", "sys-monitor"))
+	dir := newConfigDir(t)
+	if err := os.CopyFS(dir, example); err != nil {
+		t.Fatalf("copy the shipped example: %v", err)
+	}
+	chmodConfigEntry(t, filepath.Join(dir, "config.json"), 0o400)
+
+	cfg, err := loadFromDir(t.Context(), dir)
+	if err != nil {
+		t.Fatalf("the shipped example must stay loadable: %v", err)
+	}
+	if len(cfg.Channels) != 4 || cfg.Routing.Default == nil || cfg.Routing.Audit == nil {
+		t.Fatalf("expected the example to demonstrate named channels and routing: %+v", cfg)
+	}
+	if cfg.Load.CheckInterval != defaultCheckInterval || cfg.Load.Cooldown != defaultLoadCooldown || cfg.Load.Threshold != 4 {
+		t.Fatalf("unexpected example load settings: %+v", cfg.Load)
+	}
+	if cfg.Audit.RepeatWindow != 0 {
+		t.Fatalf("expected a disabled repeat window, got %+v", cfg.Audit)
+	}
+	assertExampleWhitelist(t, cfg.Audit.Whitelist)
+}
+
+func assertExampleWhitelist(t *testing.T, rules []WhitelistRule) {
+	t.Helper()
+
+	if len(rules) != 4 {
+		t.Fatalf("expected four rules in the example, got %+v", rules)
+	}
+
+	tests := []struct {
+		name            string
+		rule            WhitelistRule
+		bits            int
+		validPrefix     bool
+		wantAccount     bool
+		wantFingerprint bool
+	}{
+		{name: "address rule", rule: rules[0], bits: 32, validPrefix: true, wantAccount: true},
+		{name: "subnet rule", rule: rules[1], bits: 24, validPrefix: true, wantAccount: true},
+		{name: "combined rule", rule: rules[2], bits: 32, validPrefix: true, wantAccount: true, wantFingerprint: true},
+		{name: "key only rule", rule: rules[3], wantFingerprint: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if tc.wantAccount && tc.rule.User == "" {
+				t.Fatalf("expected an account, got %+v", tc.rule)
+			}
+			if !tc.wantAccount && tc.rule.User != "" {
+				t.Fatalf("unexpected account, got %+v", tc.rule)
+			}
+			if tc.rule.Prefix.IsValid() != tc.validPrefix {
+				t.Fatalf("unexpected prefix, got %+v", tc.rule)
+			}
+			if tc.validPrefix && tc.rule.Prefix.Bits() != tc.bits {
+				t.Fatalf("unexpected prefix length, got %+v", tc.rule)
+			}
+			if tc.wantFingerprint && tc.rule.Fingerprint == "" {
+				t.Fatalf("expected a fingerprint, got %+v", tc.rule)
+			}
+			if !tc.wantFingerprint && tc.rule.Fingerprint != "" {
+				t.Fatalf("unexpected fingerprint, got %+v", tc.rule)
+			}
+		})
+	}
+	assertDistinctAccounts(t, rules)
+}
+
+func assertDistinctAccounts(t *testing.T, rules []WhitelistRule) {
+	t.Helper()
+
+	if rules[0].User == rules[1].User || rules[0].User == rules[2].User || rules[1].User == rules[2].User {
+		t.Fatalf("expected the example rules to use distinct accounts, got %+v", rules)
+	}
+}
+
+func TestLoadFileRejectsInvalidInput(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		old     string
+		new     string
+		name    string
+		wantErr string
+	}{
+		{name: "broken json", old: `"threshold": 3.5`, new: `"threshold": 3.5,,`, wantErr: "decode json"},
+		{name: "trailing data", old: "\n}", new: "\n} {}", wantErr: "trailing data"},
+		{
+			name:    "unknown top level field",
+			old:     `"server_name": "srv-example-01",`,
+			new:     `"server_name": "srv-example-01", "log_level": "debug",`,
+			wantErr: `unknown field "log_level"`,
+		},
+		{
+			name:    "unknown nested field",
+			old:     "\"threshold\": 3.5\n  },",
+			new:     "\"threshold\": 3.5, \"psi\": true\n  },",
+			wantErr: `unknown field "psi"`,
+		},
+		{name: "missing server name", old: "\"server_name\": \"srv-example-01\",\n", new: "", wantErr: "server_name must not be empty"},
+		{name: "blank server name", old: `"srv-example-01"`, new: `"   "`, wantErr: "server_name must not be empty"},
+		{
+			name:    "invalid server name",
+			old:     "\"srv-example-01\",\n  \"load\"",
+			new:     "\"srv;01\",\n  \"load\"",
+			wantErr: "server_name may contain only",
+		},
+		{name: "missing threshold", old: ",\n    \"threshold\": 3.5", new: "", wantErr: "load.threshold"},
+		{
+			name:    "zero threshold",
+			old:     "\"load\": {\n    \"check_interval\": \"40s\",\n    \"threshold\": 3.5",
+			new:     "\"load\": {\n    \"check_interval\": \"40s\",\n    \"threshold\": 0",
+			wantErr: "positive number",
+		},
+		{
+			name:    "negative threshold",
+			old:     "\"40s\",\n    \"threshold\": 3.5",
+			new:     "\"40s\",\n    \"threshold\": -1",
+			wantErr: "must be a positive",
+		},
+		{name: "bad interval", old: `"check_interval": "40s"`, new: `"check_interval": "soon"`, wantErr: "load.check_interval: time:"},
+		{name: "bad repeat window", old: `"repeat_window": "10m"`, new: `"repeat_window": "later"`, wantErr: "audit.repeat_window: time:"},
+		{name: "negative repeat window", old: `"repeat_window": "10m",`, new: `"repeat_window": "-1m",`, wantErr: "must not be negative"},
+		{
+			name:    "empty whitelist rule",
+			old:     "\"whitelist\": [\n      {\"user\": \"deploy\", \"ip\": \"192.0.2.10\"}\n    ]",
+			new:     `"whitelist": [{}]`,
+			wantErr: "at least one of user, ip, or fingerprint",
+		},
+		{
+			name:    "bad fingerprint",
+			old:     `"ip": "192.0.2.10"`,
+			new:     `"fingerprint": "MD5:aa:bb"`,
+			wantErr: "fingerprint must be a SHA256",
+		},
+		{name: "bad address", old: "\"whitelist\": [\n", new: "\"whitelist\": [{\"ip\": \"999.1.1.1\"},\n", wantErr: "CIDR prefix"},
+		{
+			name:    "prefix with host bits",
+			old:     "\"whitelist\": [\n      {\"user\": \"deploy\"",
+			new:     "\"whitelist\": [\n      {\"ip\": \"192.0.2.9/24\"},\n      {\"user\": \"deploy\"",
+			wantErr: "host bits",
+		},
+		{name: "bad user", old: `{"user": "deploy"`, new: `{"user": "Bad User"`, wantErr: "user must be a valid account name"},
+		{
+			name:    "bad telegram token",
+			old:     `"bot_token": "100000001:tgTestTokenExample00000000000000001"`,
+			new:     `"bot_token": "abc"`,
+			wantErr: "tg-main.bot_token",
+		},
+		{name: "bad telegram chat", old: `"-1002003004005"`, new: `"chat"`, wantErr: "tg-main.chat_id"},
+		{name: "telegram without chat", old: ",\n      \"chat_id\": \"-1002003004005\"", new: "", wantErr: "tg-main.chat_id"},
+		{
+			name:    "matrix scheme",
+			old:     `"url": "https://matrix.example.com"`,
+			new:     `"url": "ftp://matrix.example.com"`,
+			wantErr: "mx-main.url scheme",
+		},
+		{name: "matrix room", old: `"!roomKey:matrix.example.com"`, new: `"room"`, wantErr: "mx-main.room_id"},
+		{name: "matrix empty token", old: `"syt_x"`, new: `""`, wantErr: "mx-main.access_token"},
+		{
+			name:    "matrix without coordinates",
+			old:     "\"url\": \"https://matrix.example.com\",\n      \"room_id\": \"!roomKey:matrix.example.com\",\n",
+			new:     "",
+			wantErr: "mx-main.url scheme",
+		},
+		{name: "ntfy scheme", old: `"url": "https://ntfy.example.org"`, new: `"url": "ntfy.example.org"`, wantErr: "ntfy-main.url scheme"},
+		{name: "ntfy topic", old: `"alerts_example"`, new: `"alerts example"`, wantErr: "ntfy-main.topic"},
+		{
+			name:    "ntfy with token only",
+			old:     "\"url\": \"https://ntfy.example.org\",\n      \"topic\": \"alerts_example\",\n",
+			new:     "",
+			wantErr: "ntfy-main.url scheme",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := writeTrustedConfig(t, mutateConfig(t, tc.old, tc.new))
+
+			_, err := loadFromDir(t.Context(), dir)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestLoadFileCooldown(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		cooldown string
+		wantErr  string
+		want     time.Duration
+	}{
+		{name: "explicit cooldown", cooldown: "3m", want: 3 * time.Minute},
+		{name: "disabled cooldown", cooldown: "0s", want: 0},
+		{name: "bad cooldown", cooldown: "soon", wantErr: "load.cooldown: time:"},
+		{name: "negative cooldown", cooldown: "-10s", wantErr: "load.cooldown must not be negative"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			body := mutateConfig(t, `"threshold": 3.5`, `"cooldown": "`+tc.cooldown+`", "threshold": 3.5`)
+			dir := writeTrustedConfig(t, body)
+
+			cfg, err := loadFromDir(t.Context(), dir)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if cfg.Load.Cooldown != tc.want {
+				t.Fatalf("expected cooldown %s, got %s", tc.want, cfg.Load.Cooldown)
+			}
+		})
+	}
+}
+
+func TestLoadFileCheckInterval(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		interval string
+		wantErr  string
+		want     time.Duration
+	}{
+		{name: "minimum allowed interval", interval: "5s", want: 5 * time.Second},
+		{name: "bad interval", interval: "soon", wantErr: "load.check_interval: time:"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			body := mutateConfig(t, `"check_interval": "40s"`, `"check_interval": "`+tc.interval+`"`)
+			cfg, err := loadFromDir(t.Context(), writeTrustedConfig(t, body))
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if cfg.Load.CheckInterval != tc.want {
+				t.Fatalf("expected check_interval %s, got %s", tc.want, cfg.Load.CheckInterval)
+			}
+		})
+	}
+
+	tooShort := []string{"4s", "1ms", "0s", "-5s"}
+	for _, raw := range tooShort {
+		t.Run("below minimum "+raw, func(t *testing.T) {
+			t.Parallel()
+
+			body := mutateConfig(t, `"check_interval": "40s"`, `"check_interval": "`+raw+`"`)
+			_, err := loadFromDir(t.Context(), writeTrustedConfig(t, body))
+			if err == nil || !strings.Contains(err.Error(), "load.check_interval must be at least 5s") {
+				t.Fatalf("expected minimum interval error for %q, got %v", raw, err)
+			}
+		})
+	}
+}

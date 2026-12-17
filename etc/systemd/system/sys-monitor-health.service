@@ -1,0 +1,40 @@
+[Unit]
+Description=Alert when the sys-monitor daemon stops reporting
+Documentation=https://github.com/webstudiobond/sys-monitor
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=sys-monitor
+Group=sys-monitor
+ExecStart=/usr/bin/sys-monitor healthcheck
+LoadCredential=config:/etc/sys-monitor/config.json
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+PrivateDevices=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=link-local multicast
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM

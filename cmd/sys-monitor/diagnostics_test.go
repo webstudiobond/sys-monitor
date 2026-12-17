@@ -1,0 +1,399 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/webstudiobond/sys-monitor/internal/config"
+	"github.com/webstudiobond/sys-monitor/internal/notify"
+)
+
+func TestRunConfigCmdSummarizesConfiguration(t *testing.T) {
+	t.Parallel()
+
+	rig := newTestRig(t, testConfig())
+
+	got := captureOutput(t, func(out io.Writer) error {
+		return runConfigCmd(t.Context(), []string{"validate"}, out, io.Discard, rig.env)
+	})
+	want := `configuration is valid
+  server name:    srv
+  channels:       recording
+  load threshold: 4.50
+  check interval: 25s
+  load cooldown:  1m0s
+  disk mounts:    / (display only)
+  watched units:  none
+  repeat window:  10m0s
+  whitelist:      1 rule(s)
+`
+	if got != want {
+		t.Fatalf("unexpected summary:\n%s", got)
+	}
+}
+
+func TestRunConfigCmdReportsDisabledWindows(t *testing.T) {
+	t.Parallel()
+
+	settings := testConfig()
+	settings.Load.Cooldown = 0
+	settings.Audit.RepeatWindow = 0
+	settings.Disk.Mounts = []config.DiskMountConfig{{Path: "/", ThresholdPct: 85}, {Path: "/home"}}
+	settings.Units.Watch = []string{"snapshot.service", "metrics.service"}
+	rig := newTestRig(t, settings)
+
+	got := captureOutput(t, func(out io.Writer) error {
+		return runConfigValidateCmd(t.Context(), nil, out, rig.env)
+	})
+	if !strings.Contains(got, "  load cooldown:  off\n") || !strings.Contains(got, "  repeat window:  off\n") ||
+		!strings.Contains(got, "  disk mounts:    / (>=85%), /home (display only)\n") ||
+		!strings.Contains(got, "  watched units:  snapshot.service, metrics.service\n") {
+		t.Fatalf("expected disabled windows, disk mounts, and watched units summary, got %q", got)
+	}
+}
+
+func TestRunConfigCmdRejectsInvalidConfiguration(t *testing.T) {
+	t.Parallel()
+
+	rig := newTestRig(t, testConfig())
+	rig.env.loadConfig = failedConfigLoad
+
+	err := runConfigValidateCmd(t.Context(), nil, io.Discard, rig.env)
+	if err == nil || !strings.Contains(err.Error(), "configuration is invalid: configuration is missing") {
+		t.Fatalf("expected the configuration failure to surface, got %v", err)
+	}
+
+	rig = newTestRig(t, testConfig())
+	rig.env.validateMounts = func([]string) error {
+		return errors.New(`disk mount "/hom" is not an active mountpoint`)
+	}
+	err = runConfigValidateCmd(t.Context(), nil, io.Discard, rig.env)
+	if err == nil || !strings.Contains(err.Error(), `configuration is invalid: disk mount "/hom"`) {
+		t.Fatalf("expected mountpoint validation error to surface, got %v", err)
+	}
+
+	rig = newTestRig(t, testConfig())
+	rig.env.validateUnits = func(context.Context, []string) error {
+		return errors.New(`watched unit "typo.service" is not found`)
+	}
+	err = runConfigValidateCmd(t.Context(), nil, io.Discard, rig.env)
+	if err == nil || !strings.Contains(err.Error(), `configuration is invalid: watched unit "typo.service"`) {
+		t.Fatalf("expected watched unit validation error to surface, got %v", err)
+	}
+}
+
+func TestDiagnosticCommandsHelpAndArguments(t *testing.T) {
+	t.Parallel()
+
+	commands := []struct {
+		run  func(context.Context, []string, io.Writer, *environment) error
+		name string
+	}{
+		{name: "config validate", run: runConfigValidateCmd},
+		{name: "test-notify", run: runTestNotifyCmd},
+		{name: "healthcheck", run: runHealthcheckCmd},
+	}
+
+	for _, tc := range commands {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			rig := newTestRig(t, testConfig())
+			for _, flag := range []string{"-h", "--help"} {
+				got := captureOutput(t, func(out io.Writer) error {
+					return tc.run(t.Context(), []string{flag}, out, rig.env)
+				})
+				if !hasUsageOutput(got) {
+					t.Fatalf("expected the usage for %s, got %q", flag, got)
+				}
+			}
+
+			err := tc.run(t.Context(), []string{"extra"}, io.Discard, rig.env)
+			if err == nil || !strings.Contains(err.Error(), tc.name+" does not accept arguments") {
+				t.Fatalf("expected the unexpected argument to surface, got %v", err)
+			}
+			if rig.load.reports.Load() != 0 || len(rig.sender.sent) != 0 {
+				t.Fatalf("expected nothing to be sent, got %d reports and %d notifications", rig.load.reports.Load(), len(rig.sender.sent))
+			}
+		})
+	}
+}
+
+func TestRunTestNotifyDeliversTheReport(t *testing.T) {
+	t.Parallel()
+
+	rig := newTestRig(t, testConfig())
+
+	got := captureOutput(t, func(out io.Writer) error {
+		return runTestNotifyCmd(t.Context(), nil, out, rig.env)
+	})
+	if message := rig.sender.await(t); message.Title != "🧪 Test High Load: srv" {
+		t.Fatalf("expected the report to be marked as a test, got %q", message.Title)
+	}
+	if rig.load.reports.Load() != 1 || rig.load.checks.Load() != 0 {
+		t.Fatalf("expected the report to bypass the alert rule, got %+v", rig.load)
+	}
+	if want := "test notification delivered to recording\n"; got != want {
+		t.Fatalf("expected %q, got %q", want, got)
+	}
+}
+
+func TestRunTestNotifyFailsWithoutReport(t *testing.T) {
+	t.Parallel()
+
+	rig := newTestRig(t, testConfig())
+	rig.load.reportErr = errors.New("proc is unreadable")
+
+	err := runTestNotifyCmd(t.Context(), nil, io.Discard, rig.env)
+	if err == nil || !strings.Contains(err.Error(), "build high load report: proc is unreadable") {
+		t.Fatalf("expected the report failure to surface, got %v", err)
+	}
+	rig.sender.expectSilence(t)
+}
+
+func TestRunTestNotifyFailsWithoutConfiguration(t *testing.T) {
+	t.Parallel()
+
+	rig := newTestRig(t, testConfig())
+	rig.env.loadConfig = failedConfigLoad
+
+	err := runTestNotifyCmd(t.Context(), nil, io.Discard, rig.env)
+	if err == nil || !strings.Contains(err.Error(), "load configuration: configuration is missing") {
+		t.Fatalf("expected the configuration failure to surface, got %v", err)
+	}
+	rig.sender.expectSilence(t)
+}
+
+func TestRunTestNotifyFailsWhenDeliveryFails(t *testing.T) {
+	t.Parallel()
+
+	rig := newTestRig(t, testConfig())
+	rig.sender.failures.Store(1)
+
+	err := runTestNotifyCmd(t.Context(), nil, io.Discard, rig.env)
+	if !errors.Is(err, errChannelDown) || !strings.Contains(err.Error(), "send test notification") {
+		t.Fatalf("expected the delivery failure to surface, got %v", err)
+	}
+}
+
+func TestRunTestNotifyChecksEveryChannelDespiteRouting(t *testing.T) {
+	t.Parallel()
+
+	primary := newRecordingSender()
+	backup := newRecordingSender()
+	settings := testConfig()
+	settings.Routing = config.RoutingConfig{
+		Default: &config.RouteRule{Channels: []string{"primary"}},
+	}
+	rig := newTestRig(t, settings)
+	rig.env.senders = func(*config.Config) []notify.Sender {
+		return []notify.Sender{
+			namedRecordingSender{name: "primary", inner: primary},
+			namedRecordingSender{name: "backup", inner: backup},
+		}
+	}
+
+	if err := runTestNotifyCmd(t.Context(), nil, io.Discard, rig.env); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	primary.await(t)
+	backup.await(t)
+}
+
+type namedRecordingSender struct {
+	inner *recordingSender
+	name  string
+}
+
+func (s namedRecordingSender) Name() string {
+	return s.name
+}
+
+func (s namedRecordingSender) Send(ctx context.Context, msg notify.Message) error {
+	return s.inner.Send(ctx, msg)
+}
+
+func TestRunHealthcheckAcceptsFreshHeartbeat(t *testing.T) {
+	t.Parallel()
+
+	rig := newTestRig(t, testConfig())
+	rig.seedState(t, time.Now().Add(-time.Minute))
+
+	got := captureOutput(t, func(out io.Writer) error {
+		return runHealthcheckCmd(t.Context(), nil, out, rig.env)
+	})
+	if !strings.HasPrefix(got, "daemon heartbeat is fresh, saved at ") {
+		t.Fatalf("expected the fresh heartbeat to be reported, got %q", got)
+	}
+	rig.sender.expectSilence(t)
+}
+
+func TestRunHealthcheckAcceptsFutureHeartbeat(t *testing.T) {
+	t.Parallel()
+
+	rig := newTestRig(t, testConfig())
+	rig.seedState(t, time.Now().Add(time.Hour))
+
+	if err := runHealthcheckCmd(t.Context(), nil, io.Discard, rig.env); err != nil {
+		t.Fatalf("a clock that moved backwards must not raise an alert: %v", err)
+	}
+	rig.sender.expectSilence(t)
+}
+
+func TestRunHealthcheckAlertsOnStaleHeartbeat(t *testing.T) {
+	t.Parallel()
+
+	rig := newTestRig(t, testConfig())
+	stale := time.Now().Add(-10 * time.Minute)
+	rig.seedState(t, stale)
+	rig.env.now = func() time.Time { return stale.Add(10 * time.Minute) }
+
+	got := captureOutput(t, func(out io.Writer) error {
+		return runHealthcheckCmd(t.Context(), nil, out, rig.env)
+	})
+	if want := "daemon heartbeat is stale, alert delivered\n"; got != want {
+		t.Fatalf("expected %q, got %q", want, got)
+	}
+	if message := rig.sender.await(t); message.Title != "⚠ sys-monitor: srv" || !strings.Contains(message.Body, "has not reported for 10m0s") {
+		t.Fatalf("unexpected alert %q:\n%s", message.Title, message.Body)
+	}
+}
+
+func TestRunHealthcheckAlertsWhenDaemonNeverReported(t *testing.T) {
+	t.Parallel()
+
+	rig := newTestRig(t, testConfig())
+
+	if err := runHealthcheckCmd(t.Context(), nil, io.Discard, rig.env); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if message := rig.sender.await(t); !strings.Contains(message.Body, "has never reported a heartbeat.") {
+		t.Fatalf("expected the missing heartbeat to be reported, got %q", message.Body)
+	}
+}
+
+func TestRunHealthcheckAlertsWhenStateDirectoryMissing(t *testing.T) {
+	t.Parallel()
+
+	rig := newTestRig(t, testConfig())
+	rig.env.statePath = filepath.Join(t.TempDir(), "absent", "state.json")
+
+	if err := runHealthcheckCmd(t.Context(), nil, io.Discard, rig.env); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if message := rig.sender.await(t); !strings.Contains(message.Body, "has never reported a heartbeat.") {
+		t.Fatalf("expected the missing heartbeat alert, got %q", message.Body)
+	}
+}
+
+func TestRunHealthcheckFailsWithoutConfiguration(t *testing.T) {
+	t.Parallel()
+
+	rig := newTestRig(t, testConfig())
+	rig.env.loadConfig = failedConfigLoad
+
+	err := runHealthcheckCmd(t.Context(), nil, io.Discard, rig.env)
+	if err == nil || !strings.Contains(err.Error(), "load configuration: configuration is missing") {
+		t.Fatalf("expected the configuration failure to surface, got %v", err)
+	}
+	rig.sender.expectSilence(t)
+}
+
+func TestRunHealthcheckFailsOnBrokenState(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		wantOut      string
+		failures     int32
+		wantAlert    bool
+		wantChanDown bool
+	}{
+		{name: "delivers alert and still fails", wantOut: "daemon state is unreadable, alert delivered\n", wantAlert: true},
+		{name: "reports joined send failure", failures: 1, wantChanDown: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			settings := testConfig()
+			settings.ServerName = "health.example.net"
+			rig := newTestRig(t, settings)
+			rig.sender.failures.Store(tc.failures)
+			if err := os.WriteFile(rig.env.statePath, []byte("{broken"), 0o600); err != nil {
+				t.Fatalf("write broken state: %v", err)
+			}
+
+			var err error
+			got := captureOutput(t, func(out io.Writer) error {
+				err = runHealthcheckCmd(t.Context(), nil, out, rig.env)
+				return nil
+			})
+			if err == nil || !strings.Contains(err.Error(), "read daemon state") {
+				t.Fatalf("expected the broken state to surface, got %v", err)
+			}
+			if tc.wantOut != "" && got != tc.wantOut {
+				t.Fatalf("expected output %q, got %q", tc.wantOut, got)
+			}
+			if tc.wantChanDown && !errors.Is(err, errChannelDown) {
+				t.Fatalf("expected channel failure to be joined, got %v", err)
+			}
+			if tc.wantAlert {
+				message := rig.sender.await(t)
+				if message.Title != "⚠ sys-monitor: health.example.net" || !strings.Contains(message.Body, "cannot be read:") {
+					t.Fatalf("unexpected unreadable state alert %q:\n%s", message.Title, message.Body)
+				}
+			} else {
+				rig.sender.expectSilence(t)
+			}
+		})
+	}
+}
+
+func TestRunHealthcheckFailsWhenAlertCannotBeSent(t *testing.T) {
+	t.Parallel()
+
+	rig := newTestRig(t, testConfig())
+	rig.seedState(t, time.Now().Add(-time.Hour))
+	rig.sender.failures.Store(1)
+
+	err := runHealthcheckCmd(t.Context(), nil, io.Discard, rig.env)
+	if !errors.Is(err, errChannelDown) || !strings.Contains(err.Error(), "send daemon heartbeat alert") {
+		t.Fatalf("expected the delivery failure to surface, got %v", err)
+	}
+}
+
+func TestSilentDaemonMessage(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC)
+	tail := "\nSSH logins and the load average are not monitored until it is back."
+
+	never := silentDaemonMessage("srv", time.Time{}, now)
+	if never.Category != notify.CategoryHealthcheck || never.Title != "⚠ sys-monitor: srv" || never.Body != "Alert Time: 2026-03-04 05:06:07\n\nThe monitoring daemon has never reported a heartbeat."+tail {
+		t.Fatalf("unexpected message %q:\n%s", never.Title, never.Body)
+	}
+
+	stale := silentDaemonMessage("srv", now.Add(-2*time.Hour), now)
+	if want := "Alert Time: 2026-03-04 05:06:07\n\nThe monitoring daemon has not reported for 2h0m0s, the last heartbeat was at 2026-03-04 03:06:07." + tail; stale.Body != want {
+		t.Fatalf("expected %q, got %q", want, stale.Body)
+	}
+}
+
+func TestUnreadableStateMessage(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC)
+	msg := unreadableStateMessage("health.example.com", errors.New("corrupt json"), now)
+	want := "Alert Time: 2026-03-04 05:06:07\n\nThe monitoring daemon state cannot be read: corrupt json.\nSSH logins and the load average may not be monitored properly until it is checked."
+	if msg.Title != "⚠ sys-monitor: health.example.com" || msg.Body != want {
+		t.Fatalf("unexpected unreadable state message %q:\n%s", msg.Title, msg.Body)
+	}
+}

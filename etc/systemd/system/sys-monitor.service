@@ -1,0 +1,51 @@
+[Unit]
+Description=SSH login and high load monitor
+Documentation=https://github.com/webstudiobond/sys-monitor
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=notify
+User=sys-monitor
+Group=sys-monitor
+SupplementaryGroups=systemd-journal
+ExecStart=/usr/bin/sys-monitor --daemon
+Restart=always
+RestartSec=5s
+RestartSteps=5
+RestartMaxDelaySec=10min
+WatchdogSec=180s
+StateDirectory=sys-monitor
+StateDirectoryMode=0700
+LoadCredential=config:/etc/sys-monitor/config.json
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+BindReadOnlyPaths=-/home
+ProtectProc=default
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+PrivateDevices=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=link-local multicast
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

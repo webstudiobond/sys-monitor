@@ -1,0 +1,188 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/webstudiobond/sys-monitor/internal/config"
+	"github.com/webstudiobond/sys-monitor/internal/notify"
+	"github.com/webstudiobond/sys-monitor/internal/state"
+)
+
+const (
+	heartbeatStaleAfter = 5 * time.Minute
+	testTitle           = "🧪 Test High Load: "
+)
+
+func runConfigCmd(ctx context.Context, args []string, out, errOut io.Writer, env *environment) error {
+	if len(args) < 1 {
+		printUsage(errOut)
+		return errors.New("config requires a subcommand: validate")
+	}
+
+	subcommand := args[0]
+	rest := args[1:]
+	switch {
+	case slices.Contains(helpFlags, subcommand):
+		if len(rest) > 0 {
+			return fmt.Errorf("config does not accept arguments: %v", args)
+		}
+		printUsage(out)
+		return nil
+	case subcommand == "validate":
+		return runConfigValidateCmd(ctx, rest, out, env)
+	default:
+		printUsage(errOut)
+		return fmt.Errorf("unknown config subcommand %q", subcommand)
+	}
+}
+
+func runConfigValidateCmd(ctx context.Context, args []string, out io.Writer, env *environment) error {
+	help, err := parseArguments("config validate", args, out)
+	if err != nil || help {
+		return err
+	}
+
+	settings, err := env.loadConfig(ctx)
+	if err != nil {
+		return fmt.Errorf("configuration is invalid: %w", err)
+	}
+	if err := env.validateMounts(mountPaths(settings.Disk)); err != nil {
+		return fmt.Errorf("configuration is invalid: %w", err)
+	}
+	if err := env.validateUnits(ctx, settings.Units.Watch); err != nil {
+		return fmt.Errorf("configuration is invalid: %w", err)
+	}
+	channels := notify.NewDispatcher(notify.Routing{}, env.senders(settings)...).Names()
+
+	writeFormatted(out, "configuration is valid\n")
+	writeFormatted(out, "  server name:    %s\n", settings.ServerName)
+	writeFormatted(out, "  channels:       %s\n", strings.Join(channels, ", "))
+	writeFormatted(out, "  load threshold: %.2f\n", settings.Load.Threshold)
+	writeFormatted(out, "  check interval: %s\n", settings.Load.CheckInterval)
+	writeFormatted(out, "  load cooldown:  %s\n", formatWindow(settings.Load.Cooldown))
+	writeFormatted(out, "  disk mounts:    %s\n", formatDiskMounts(settings.Disk))
+	writeFormatted(out, "  watched units:  %s\n", formatWatchedUnits(settings.Units))
+	writeFormatted(out, "  repeat window:  %s\n", formatWindow(settings.Audit.RepeatWindow))
+	writeFormatted(out, "  whitelist:      %d rule(s)\n", len(settings.Audit.Whitelist))
+	return nil
+}
+
+func formatWatchedUnits(units config.UnitsConfig) string {
+	if len(units.Watch) == 0 {
+		return "none"
+	}
+	return strings.Join(units.Watch, ", ")
+}
+
+func formatDiskMounts(disk config.DiskConfig) string {
+	parts := make([]string, 0, len(disk.Mounts))
+	for _, mount := range disk.Mounts {
+		if mount.ThresholdPct > 0 {
+			parts = append(parts, fmt.Sprintf("%s (>=%d%%)", mount.Path, mount.ThresholdPct))
+			continue
+		}
+		parts = append(parts, mount.Path+" (display only)")
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatWindow(window time.Duration) string {
+	if window <= 0 {
+		return "off"
+	}
+	return window.String()
+}
+
+func runTestNotifyCmd(ctx context.Context, args []string, out io.Writer, env *environment) error {
+	help, err := parseArguments("test-notify", args, out)
+	if err != nil || help {
+		return err
+	}
+
+	settings, err := env.loadConfig(ctx)
+	if err != nil {
+		return fmt.Errorf("load configuration: %w", err)
+	}
+	message, err := env.newLoad(env.runner, settings.Load, mountPaths(settings.Disk), settings.ServerName).Report(ctx)
+	if err != nil {
+		return fmt.Errorf("build high load report: %w", err)
+	}
+	message.Title = testTitle + settings.ServerName
+
+	dispatcher := notify.NewDispatcher(notify.Routing{}, env.senders(settings)...)
+	if err := dispatcher.SendAll(ctx, *message); err != nil {
+		return fmt.Errorf("send test notification: %w", err)
+	}
+	writeFormatted(out, "test notification delivered to %s\n", strings.Join(dispatcher.Names(), ", "))
+	return nil
+}
+
+func runHealthcheckCmd(ctx context.Context, args []string, out io.Writer, env *environment) error {
+	help, err := parseArguments("healthcheck", args, out)
+	if err != nil || help {
+		return err
+	}
+
+	settings, err := env.loadConfig(ctx)
+	if err != nil {
+		return fmt.Errorf("load configuration: %w", err)
+	}
+	now := env.now()
+	saved, err := state.Load(env.statePath)
+	if err != nil {
+		message := unreadableStateMessage(settings.ServerName, err, now)
+		if sendErr := notify.NewDispatcher(buildRouting(settings.Routing), env.senders(settings)...).Send(ctx, message); sendErr != nil {
+			return fmt.Errorf("read daemon state: %w", errors.Join(err, fmt.Errorf("send daemon state alert: %w", sendErr)))
+		}
+		slog.Error("daemon state is unreadable, alert delivered", "error", err)
+		writeFormatted(out, "daemon state is unreadable, alert delivered\n")
+		return fmt.Errorf("read daemon state: %w", err)
+	}
+
+	if !saved.SavedAt.IsZero() && now.Sub(saved.SavedAt) <= heartbeatStaleAfter {
+		writeFormatted(out, "daemon heartbeat is fresh, saved at %s\n", saved.SavedAt.Format(time.DateTime))
+		return nil
+	}
+
+	message := silentDaemonMessage(settings.ServerName, saved.SavedAt, now)
+	if err := notify.NewDispatcher(buildRouting(settings.Routing), env.senders(settings)...).Send(ctx, message); err != nil {
+		return fmt.Errorf("send daemon heartbeat alert: %w", err)
+	}
+	slog.Warn("daemon heartbeat is stale, alert sent", "saved_at", saved.SavedAt)
+	writeFormatted(out, "daemon heartbeat is stale, alert delivered\n")
+	return nil
+}
+
+func healthcheckTitle(server string) string {
+	return "⚠ sys-monitor: " + server
+}
+
+func silentDaemonMessage(server string, savedAt, now time.Time) notify.Message {
+	status := "The monitoring daemon has never reported a heartbeat."
+	if !savedAt.IsZero() {
+		status = fmt.Sprintf("The monitoring daemon has not reported for %s, the last heartbeat was at %s.",
+			now.Sub(savedAt).Round(time.Second), savedAt.Format(time.DateTime))
+	}
+	return notify.Message{
+		Category: notify.CategoryHealthcheck,
+		Title:    healthcheckTitle(server),
+		Body: fmt.Sprintf("Alert Time: %s\n\n%s\nSSH logins and the load average are not monitored until it is back.",
+			now.Format(time.DateTime), status),
+	}
+}
+
+func unreadableStateMessage(server string, cause error, now time.Time) notify.Message {
+	return notify.Message{
+		Category: notify.CategoryHealthcheck,
+		Title:    healthcheckTitle(server),
+		Body: fmt.Sprintf("Alert Time: %s\n\nThe monitoring daemon state cannot be read: %v.\nSSH logins and the load average may not be monitored properly until it is checked.",
+			now.Format(time.DateTime), cause),
+	}
+}

@@ -1,0 +1,57 @@
+{
+  "server_name": "srv-example-01",
+  "load": {
+    "check_interval": "25s",
+    "cooldown": "1m",
+    "threshold": 4.0
+  },
+  "audit": {
+    "repeat_window": "0s",
+    "whitelist": [
+      {"user": "deploy", "ip": "192.0.2.10"},
+      {"user": "backup", "ip": "198.51.100.0/24"},
+      {"user": "admin", "ip": "192.0.2.11", "fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
+      {"fingerprint": "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"}
+    ]
+  },
+  "channels": {
+    "ntfy-ssh": {
+      "type": "ntfy",
+      "url": "https://ntfy.example.org",
+      "topic": "monit-ssh",
+      "token": "tk_ssh"
+    },
+    "ntfy-load": {
+      "type": "ntfy",
+      "url": "https://ntfy.example.org",
+      "topic": "monit-load",
+      "token": "tk_load"
+    },
+    "matrix-ops": {
+      "type": "matrix",
+      "url": "https://matrix.example.com",
+      "room_id": "!roomKey:matrix.example.com",
+      "access_token": "syt_x"
+    },
+    "tg-fallback": {
+      "type": "telegram",
+      "bot_token": "100000001:tgTestTokenExample00000000000000001",
+      "chat_id": "-1002003004005"
+    }
+  },
+  "routing": {
+    "default": {
+      "channels": ["ntfy-load"],
+      "escalate": {
+        "after": 2,
+        "window": "15m",
+        "channels": ["matrix-ops"]
+      },
+      "fallback": ["tg-fallback"]
+    },
+    "audit": {
+      "channels": ["ntfy-ssh"],
+      "fallback": ["tg-fallback"]
+    }
+  }
+}

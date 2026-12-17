@@ -1,0 +1,12 @@
+[Unit]
+Description=Hourly check that the sys-monitor daemon is alive
+Documentation=https://github.com/webstudiobond/sys-monitor
+
+[Timer]
+OnBootSec=15min
+OnUnitActiveSec=1h
+AccuracySec=1min
+Unit=sys-monitor-health.service
+
+[Install]
+WantedBy=timers.target
