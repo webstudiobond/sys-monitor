@@ -172,7 +172,7 @@ generate_deb_repo() {
     local binary_dir
     binary_dir="${deb_root}/dists/${SUITE_NAME}/${COMPONENTS_NAME}/binary-${arch}"
     mkdir -p "${binary_dir}"
-    (cd "${deb_root}" && dpkg-scanpackages --arch "${arch}" pool/main /dev/null >"${binary_dir}/Packages") || die "Failed to scan deb packages for ${arch}"
+    (cd "${deb_root}" && dpkg-scanpackages --arch "${arch}" pool/main /dev/null) >"${binary_dir}/Packages" || die "Failed to scan deb packages for ${arch}"
     gzip -9nc "${binary_dir}/Packages" >"${binary_dir}/Packages.gz" || die "Failed to compress Packages index for ${arch}"
   done
 

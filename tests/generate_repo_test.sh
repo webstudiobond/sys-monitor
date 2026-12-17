@@ -534,3 +534,56 @@ test_generate_repo_entrypoint_execution() {
   )"
   assert_contains "Generate and sign Debian (APT) repository for sys-monitor" "${output}"
 }
+
+test_generate_repo_relative_paths() {
+  local tmp_dir
+  tmp_dir="$(mktemp -d)"
+
+  mkdir -p "${tmp_dir}/pkgs" "${tmp_dir}/existing/deb/pool/main"
+  touch "${tmp_dir}/pkgs/sys-monitor_1.0.0_amd64.deb" "${tmp_dir}/pkgs/sys-monitor_1.0.0_arm64.deb"
+  touch "${tmp_dir}/existing/deb/pool/main/sys-monitor_0.9.0_amd64.deb"
+
+  (
+    cd "${tmp_dir}"
+    check_dependencies() {
+      return 0
+    }
+    import_gpg_key() {
+      return 0
+    }
+    dpkg-scanpackages() {
+      printf "Package: sys-monitor\n"
+      return 0
+    }
+    apt-ftparchive() {
+      printf "Origin: webstudiobond\n"
+      return 0
+    }
+    sign_detached() {
+      printf "sig\n" >"${2}"
+      return 0
+    }
+    sign_clearsign() {
+      printf "clearsig\n" >"${2}"
+      return 0
+    }
+    main ./pkgs ./out ./existing
+    check_dependencies >/dev/null
+    import_gpg_key >/dev/null
+    dpkg-scanpackages >/dev/null
+    apt-ftparchive >/dev/null
+    sign_detached "" "${tmp_dir}/dummy_sig" >/dev/null
+    sign_clearsign "" "${tmp_dir}/dummy_clearsig" >/dev/null
+  )
+  assert_successful_code
+
+  assert_file_exists "${tmp_dir}/out/deb/dists/stable/main/binary-amd64/Packages"
+  assert_file_exists "${tmp_dir}/out/deb/dists/stable/main/binary-amd64/Packages.gz"
+  assert_file_exists "${tmp_dir}/out/deb/dists/stable/main/binary-arm64/Packages"
+  assert_file_exists "${tmp_dir}/out/deb/dists/stable/main/binary-arm64/Packages.gz"
+  assert_file_exists "${tmp_dir}/out/deb/dists/stable/Release"
+  assert_file_exists "${tmp_dir}/out/deb/dists/stable/Release.gpg"
+  assert_file_exists "${tmp_dir}/out/deb/dists/stable/InRelease"
+
+  rm -rf "${tmp_dir}"
+}
