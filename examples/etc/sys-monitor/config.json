@@ -8,10 +8,47 @@
   "audit": {
     "repeat_window": "0s",
     "whitelist": [
-      {"user": "deploy", "ip": "192.0.2.10"},
-      {"user": "backup", "ip": "198.51.100.0/24"},
-      {"user": "admin", "ip": "192.0.2.11", "fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
-      {"fingerprint": "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"}
+      {
+        "user": "deploy",
+        "ip": "192.0.2.10"
+      },
+      {
+        "user": "backup",
+        "ip": "198.51.100.0/24"
+      },
+      {
+        "user": "admin",
+        "ip": "192.0.2.11",
+        "fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      {
+        "fingerprint": "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+      }
+    ]
+  },
+  "disk": {
+    "check_interval": "5m",
+    "cooldown": "6h",
+    "escalation_step_pct": 5,
+    "mounts": [
+      {
+        "path": "/",
+        "threshold_pct": 85
+      },
+      {
+        "path": "/home",
+        "threshold_pct": 85
+      },
+      {
+        "path": "/var"
+      }
+    ]
+  },
+  "units": {
+    "check_interval": "1m",
+    "watch": [
+      "bro-full.service",
+      "docker.service"
     ]
   },
   "channels": {
@@ -27,11 +64,23 @@
       "topic": "monit-load",
       "token": "tk_load"
     },
+    "ntfy-wg": {
+      "type": "ntfy",
+      "url": "http://10.0.0.2:8080",
+      "topic": "monit-wg",
+      "allow_insecure_http": true
+    },
     "matrix-ops": {
       "type": "matrix",
       "url": "https://matrix.example.com",
       "room_id": "!roomKey:matrix.example.com",
       "access_token": "syt_x"
+    },
+    "matrix-v12": {
+      "type": "matrix",
+      "url": "https://matrix.example.com",
+      "room_id": "!roomKeyV12Example",
+      "access_token": "syt_v12"
     },
     "tg-fallback": {
       "type": "telegram",
@@ -42,6 +91,14 @@
   "routing": {
     "default": {
       "channels": ["ntfy-load"],
+      "fallback": ["tg-fallback"]
+    },
+    "audit": {
+      "channels": ["ntfy-ssh"],
+      "fallback": ["tg-fallback"]
+    },
+    "load": {
+      "channels": ["ntfy-load"],
       "escalate": {
         "after": 2,
         "window": "15m",
@@ -49,9 +106,21 @@
       },
       "fallback": ["tg-fallback"]
     },
-    "audit": {
-      "channels": ["ntfy-ssh"],
+    "disk": {
+      "channels": ["ntfy-wg"],
+      "escalate": {
+        "after": 2,
+        "window": "12h",
+        "channels": ["matrix-v12"]
+      },
       "fallback": ["tg-fallback"]
+    },
+    "units": {
+      "channels": ["matrix-v12"],
+      "fallback": ["tg-fallback"]
+    },
+    "healthcheck": {
+      "channels": ["ntfy-ssh", "ntfy-load", "ntfy-wg", "matrix-ops", "matrix-v12", "tg-fallback"]
     }
   }
 }

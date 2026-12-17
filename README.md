@@ -1,0 +1,117 @@
+# sys-monitor
+
+Single-binary monitor for Debian-based systems running systemd. Reports accepted SSH logins, high load, low disk space, and failed units to Telegram, Matrix, and ntfy.
+
+Opens no ports. Executes two binaries, `journalctl` and `systemctl`, by absolute path.
+
+## Alerts
+
+| Category | Fires when |
+| --- | --- |
+| `audit` | `sshd` accepts a login that no whitelist rule matches |
+| `load` | The 1-minute load average exceeds `threshold`, confirmed by Pressure Stall Information (PSI) when the kernel exposes it |
+| `disk` | A mount reaches `threshold_pct`; re-alerts after `cooldown`, on each `escalation_step_pct` rise, or on each 1% rise at 98% and above |
+| `units` | A watched unit enters `failed`; once per failed invocation, with the last 10 journal lines |
+| `healthcheck` | The daemon heartbeat is over 5 minutes old or its state is unreadable; checked hourly by timer |
+
+The `load` alert carries a one-second sample: CPU, memory, swap, disk and network throughput, filesystem usage, PSI, and the top five processes. Repeated `load` alerts back off from `cooldown` to 15 minutes.
+
+After a restart, logins accepted during downtime are replayed from the saved journal cursor, condensed into a single summary if more than 20 occurred or downtime exceeded 10 minutes.
+
+## Security
+
+- Zero third-party Go dependencies; static binary (`CGO_ENABLED=0`) installed mode `0550` (`root:sys-monitor`), with `/etc/sys-monitor` and `/var/lib/sys-monitor` mode `0700` and `state.json` mode `0600`.
+- Runs as the unprivileged `sys-monitor` user; journal access comes from the `systemd-journal` group. The unit drops all capabilities and sets `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome` (with read-only access to `/home` for mount checks), `PrivateDevices`, `MemoryDenyWriteExecute`, `RestrictNamespaces`, `IPAddressDeny=link-local multicast`, `UMask=0077`, and a syscall allowlist of `@system-service` minus `@privileged` and `@resources`. The healthcheck unit additionally drops `systemd-journal` and sets `ProtectProc=invisible` and `ProcSubset=pid`.
+- The daemon receives its config via `LoadCredential=` and never accesses `/etc/sys-monitor` directly. Every load reads through `os.Root` with `O_NOFOLLOW`, verifies `root:root` ownership, mode `0400` (`0440` via `LoadCredential=`), and `dev`/`ino` stability against TOCTOU, and caps the file at 64 KiB. Unknown JSON keys are rejected.
+- Channel endpoints require HTTPS with TLS 1.3 and refuse redirects. Plain HTTP is allowed for loopback only, or anywhere with `allow_insecure_http`.
+- Tokens are redacted from errors before they reach the log. Message bodies are HTML-escaped for Telegram and Matrix. Non-printable bytes in process names and journal excerpts are escaped; excerpts are capped at 10 lines and 1.5 KB.
+- The systemd watchdog is pinged only while the load and SSH monitors are progressing, so systemd restarts a stalled daemon.
+- State (journal cursor, heartbeat, reported failures) is capped at 64 KiB, written atomically, and survives restarts.
+
+## Install
+
+APT repository, `amd64` and `arm64`:
+
+```sh
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://webstudiobond.github.io/sys-monitor/webstudiobond.asc | sudo tee /etc/apt/keyrings/webstudiobond.asc > /dev/null
+echo "deb [signed-by=/etc/apt/keyrings/webstudiobond.asc] https://webstudiobond.github.io/sys-monitor/deb stable main" | sudo tee /etc/apt/sources.list.d/sys-monitor.list
+sudo apt update
+sudo apt install sys-monitor
+```
+
+Or the `.deb` attached to a [release](https://github.com/webstudiobond/sys-monitor/releases): `sudo apt install ./sys-monitor_<version>_<arch>.deb`.
+
+## Configuration
+
+The package installs no config. Create `/etc/sys-monitor/config.json` for your host using [`examples/etc/sys-monitor/config.json`](examples/etc/sys-monitor/config.json) (installed at `/usr/share/doc/sys-monitor/examples/etc/sys-monitor/config.json`) as a reference. It must be owned by `root:root` with mode `0400`. Durations use Go's syntax (`25s`, `5m`, `6h`); unknown keys are rejected.
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `server_name` | required | Host label placed in every alert title. |
+| `load.threshold` | required | 1-minute load average above which the host is considered overloaded. |
+| `load.check_interval` | `25s` | How often the load average is sampled. Minimum `5s`. |
+| `load.cooldown` | `1m` | Minimum interval between load alerts. Doubles on consecutive alerts, up to 15 minutes. |
+| `audit.repeat_window` | `0s` | Window during which duplicate alerts for the same user, source IP, and key are suppressed. `0s` disables suppression. |
+| `audit.whitelist[]` | `[]` | Accepted logins that are never reported. Fields `user`, `ip` (address or CIDR), `fingerprint` (`SHA256:…`); every set field must match. Empty means every accepted login triggers an alert. |
+| `disk.mounts[]` | `/` | Mounts reported in the load alert (up to 8). Each entry takes `path` and an optional `threshold_pct` (1–99) to enable low-space alerts. |
+| `disk.check_interval` | `5m` | How often mount usage is measured. Minimum `1m`. |
+| `disk.cooldown` | `6h` | Re-alert interval while a mount stays above its threshold. |
+| `disk.escalation_step_pct` | `5` | Percentage-point increase since the last alert that triggers a re-alert before cooldown expires. |
+| `units.watch` | off | systemd units polled for the `failed` state. Up to 32 names; omit the `units` block to disable unit monitoring. |
+| `units.check_interval` | `1m` | How often watched units are polled. Minimum `15s`. |
+
+Channels, keyed by name:
+
+| Key | Applies to | Description |
+| --- | --- | --- |
+| `channels.<name>` | all | One named destination; routing rules refer to these names. |
+| `channels.<name>.type` | all | `telegram`, `matrix`, or `ntfy`. |
+| `channels.<name>.bot_token` | `telegram` | Telegram Bot API token. |
+| `channels.<name>.chat_id` | `telegram` | Target Telegram chat ID. |
+| `channels.<name>.url` | `matrix`, `ntfy` | Base URL of the homeserver or ntfy server. |
+| `channels.<name>.room_id` | `matrix` | Target Matrix room ID (`!id` for room v12, or `!localpart:server`). |
+| `channels.<name>.access_token` | `matrix` | Access token sent as `Authorization: Bearer`. |
+| `channels.<name>.topic` | `ntfy` | Target ntfy topic. |
+| `channels.<name>.token` | `ntfy` | Bearer token for servers that require authentication. Optional. |
+| `channels.<name>.allow_insecure_http` | `matrix`, `ntfy` | Permits plain HTTP to non-loopback hosts. Optional, default `false`. |
+
+Routing:
+
+| Key | Description |
+| --- | --- |
+| `routing.<category>` | Delivery rule for one category: `audit`, `load`, `disk`, `units`, `healthcheck`, or `default`. |
+| `routing.<category>.channels` | Primary destinations. Required, at least one. |
+| `routing.<category>.fallback` | Destinations tried only when every primary channel fails. Optional. |
+| `routing.<category>.escalate.after` | Number of alerts within `window` that triggers escalation. At least 2. |
+| `routing.<category>.escalate.window` | Period the alert count is measured over. |
+| `routing.<category>.escalate.channels` | Destinations added once escalation triggers. |
+
+A category without a rule follows `default`; without a `routing` block every channel receives every alert. `healthcheck` does not support `escalate`. `fallback` and `escalate.channels` must not overlap with `channels` or with each other.
+
+Partial delivery failures are retried per channel with backoff from 5 seconds to 5 minutes. `audit` alerts are retried until delivered.
+
+Create and fill in the file:
+
+```sh
+sudo install -o root -g root -m 0600 /dev/null /etc/sys-monitor/config.json
+sudo nano /etc/sys-monitor/config.json
+sudo chmod 0400 /etc/sys-monitor/config.json
+```
+
+## Validation
+
+```sh
+sudo sys-monitor config validate
+sudo sys-monitor test-notify
+```
+
+`config validate` checks the config, the configured mount points, and the watched units. `test-notify` sends a sample load report to every channel.
+
+## Activation
+
+```sh
+sudo systemctl enable --now sys-monitor.service sys-monitor-health.timer
+```
+
+No units are enabled automatically on install.
