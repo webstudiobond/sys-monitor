@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -29,7 +30,7 @@ const baseConfig = `{
   "audit": {
     "repeat_window": "10m",
     "whitelist": [
-      {"user": "deploy", "ip": "192.0.2.10"}
+      {"user": "deploy", "ip": ["192.0.2.10"]}
     ]
   },
   "channels": {
@@ -335,7 +336,7 @@ func assertLoadSettings(t *testing.T, cfg *Config) {
 	if cfg.Audit.RepeatWindow != 10*time.Minute || len(cfg.Audit.Whitelist) != 1 {
 		t.Fatalf("unexpected audit settings: %+v", cfg.Audit)
 	}
-	if rule := cfg.Audit.Whitelist[0]; rule.User != "deploy" || rule.Prefix != addrPrefix("192.0.2.10", 32) || rule.Fingerprint != "" {
+	if rule := cfg.Audit.Whitelist[0]; rule.User != "deploy" || !slices.Equal(rule.Prefixes, []netip.Prefix{addrPrefix("192.0.2.10", 32)}) || len(rule.Fingerprints) != 0 {
 		t.Fatalf("unexpected first whitelist rule: %+v", rule)
 	}
 }
@@ -400,9 +401,22 @@ func mustPrefix(t *testing.T, raw string) netip.Prefix {
 func whitelistRule(t *testing.T, user, ip, fingerprint string) WhitelistRule {
 	t.Helper()
 
-	rule, err := parseWhitelistRule(fileWhitelist{User: user, IP: ip, Fingerprint: fingerprint})
+	return whitelistListRule(t, user, listed(ip), listed(fingerprint))
+}
+
+func whitelistListRule(t *testing.T, user string, ips, fingerprints []string) WhitelistRule {
+	t.Helper()
+
+	rule, err := parseWhitelistRule(fileWhitelist{User: user, IP: ips, Fingerprint: fingerprints})
 	if err != nil {
 		t.Fatalf("parse whitelist rule: %v", err)
 	}
 	return rule
+}
+
+func listed(value string) []string {
+	if value == "" {
+		return nil
+	}
+	return []string{value}
 }

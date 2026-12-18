@@ -73,8 +73,16 @@ func journalLine(t *testing.T, cursor string, at time.Time, message string) stri
 	return string(raw)
 }
 
-func addressRule(user, address string) config.WhitelistRule {
-	return config.WhitelistRule{User: user, Prefix: netip.MustParsePrefix(address + "/32")}
+func whitelistRule(user string, networks, fingerprints []string) config.WhitelistRule {
+	prefixes := make([]netip.Prefix, 0, len(networks))
+	for _, network := range networks {
+		if prefix, err := netip.ParsePrefix(network); err == nil {
+			prefixes = append(prefixes, prefix)
+			continue
+		}
+		prefixes = append(prefixes, netip.MustParsePrefix(network+"/32"))
+	}
+	return config.WhitelistRule{User: user, Prefixes: prefixes, Fingerprints: fingerprints}
 }
 
 type journalEpisode struct {

@@ -49,7 +49,7 @@ func TestLoadFileParsesFingerprintRule(t *testing.T) {
 
 	fingerprint := fakeFingerprint("laptop key")
 	body := `{"server_name": "srv-keys", "load": {"threshold": 1.5}, "audit": {"repeat_window": "0s", ` +
-		`"whitelist": [{"fingerprint": "` + fingerprint + `"}]}, ` +
+		`"whitelist": [{"fingerprint": ["` + fingerprint + `"]}]}, ` +
 		`"channels": {"primary": {"type": "ntfy", "url": "https://ntfy.example.net", "topic": "srv_keys"}}}`
 	dir := writeTrustedConfig(t, body)
 
@@ -58,11 +58,77 @@ func TestLoadFileParsesFingerprintRule(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if len(cfg.Audit.Whitelist) != 1 || cfg.Audit.Whitelist[0].Fingerprint != fingerprint {
+	if len(cfg.Audit.Whitelist) != 1 || !slices.Equal(cfg.Audit.Whitelist[0].Fingerprints, []string{fingerprint}) {
 		t.Fatalf("expected the fingerprint rule to be parsed, got %+v", cfg.Audit.Whitelist)
 	}
-	if cfg.Audit.Whitelist[0].User != "" || cfg.Audit.Whitelist[0].Prefix.IsValid() {
+	if cfg.Audit.Whitelist[0].User != "" || len(cfg.Audit.Whitelist[0].Prefixes) != 0 {
 		t.Fatalf("expected a fingerprint-only rule, got %+v", cfg.Audit.Whitelist[0])
+	}
+}
+
+func TestLoadFileTreatsNullWhitelistListsAsUnset(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		value    string
+		wantIPs  int
+		wantKeys int
+	}{
+		{name: "null ip list", value: `{"user": "deploy", "ip": null, "fingerprint": ["` + fakeFingerprint("null ip key") + `"]}`, wantKeys: 1},
+		{name: "null fingerprint list", value: `{"user": "deploy", "ip": ["192.0.2.10"], "fingerprint": null}`, wantIPs: 1},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			body := mutateConfig(t, `{"user": "deploy", "ip": ["192.0.2.10"]}`, tc.value)
+			dir := writeTrustedConfig(t, body)
+
+			cfg, err := loadFromDir(t.Context(), dir)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if rule := cfg.Audit.Whitelist[0]; rule.User == "" || len(rule.Prefixes) != tc.wantIPs || len(rule.Fingerprints) != tc.wantKeys {
+				t.Fatalf("expected null list to stay unset, got %+v", rule)
+			}
+		})
+	}
+}
+
+func TestLoadFileRejectsInvalidWhitelistList(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		value   string
+		wantErr string
+	}{
+		{name: "string instead of a list", value: `"ip": "192.0.2.10"`, wantErr: "cannot unmarshal string"},
+		{name: "number instead of a list", value: `"ip": 42`, wantErr: "cannot unmarshal number"},
+		{name: "boolean instead of a list", value: `"ip": true`, wantErr: "cannot unmarshal bool"},
+		{name: "object instead of a list", value: `"ip": {"address": "192.0.2.10"}`, wantErr: "cannot unmarshal object"},
+		{name: "array instead of the user", value: `"user": ["deploy"], "ip": ["192.0.2.10"]`, wantErr: "cannot unmarshal array"},
+		{name: "unknown whitelist field", value: `"ips": ["192.0.2.10"], "ip": ["192.0.2.10"]`, wantErr: `unknown field "ips"`},
+		{name: "nested array instead of a value", value: `"ip": [["192.0.2.10"]]`, wantErr: "cannot unmarshal array"},
+		{name: "number instead of a value", value: `"ip": [42]`, wantErr: "cannot unmarshal number"},
+		{name: "object instead of a value", value: `"ip": [{"address": "192.0.2.10"}]`, wantErr: "cannot unmarshal object"},
+		{name: "null instead of a value", value: `"ip": [null]`, wantErr: "ip[0] must not be empty"},
+		{name: "empty list", value: `"ip": []`, wantErr: "ip must contain at least one value"},
+		{name: "malformed fingerprint", value: `"fingerprint": ["MD5:aa:bb"]`, wantErr: "fingerprint[0] must be a SHA256"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := writeTrustedConfig(t, mutateConfig(t, `"ip": ["192.0.2.10"]`, tc.value))
+			_, err := loadFromDir(t.Context(), dir)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
 	}
 }
 
@@ -133,39 +199,37 @@ func assertExampleWhitelist(t *testing.T, rules []WhitelistRule) {
 	}
 
 	tests := []struct {
-		name            string
-		rule            WhitelistRule
-		bits            int
-		validPrefix     bool
-		wantAccount     bool
-		wantFingerprint bool
+		name         string
+		rule         WhitelistRule
+		prefixBits   int
+		prefixes     int
+		fingerprints int
+		wantAccount  bool
 	}{
-		{name: "address rule", rule: rules[0], bits: 32, validPrefix: true, wantAccount: true},
-		{name: "subnet rule", rule: rules[1], bits: 24, validPrefix: true, wantAccount: true},
-		{name: "combined rule", rule: rules[2], bits: 32, validPrefix: true, wantAccount: true, wantFingerprint: true},
-		{name: "key only rule", rule: rules[3], wantFingerprint: true},
+		{name: "address rule", rule: rules[0], prefixes: 1, prefixBits: 32, wantAccount: true},
+		{name: "multi network rule", rule: rules[1], prefixes: 2, prefixBits: 24, wantAccount: true},
+		{name: "combined rule", rule: rules[2], prefixes: 2, prefixBits: 32, fingerprints: 1, wantAccount: true},
+		{name: "multi key rule", rule: rules[3], fingerprints: 2},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			if tc.wantAccount && tc.rule.User == "" {
-				t.Fatalf("expected an account, got %+v", tc.rule)
-			}
-			if !tc.wantAccount && tc.rule.User != "" {
+			if tc.wantAccount != (tc.rule.User != "") {
 				t.Fatalf("unexpected account, got %+v", tc.rule)
 			}
-			if tc.rule.Prefix.IsValid() != tc.validPrefix {
-				t.Fatalf("unexpected prefix, got %+v", tc.rule)
+			if len(tc.rule.Prefixes) != tc.prefixes || len(tc.rule.Fingerprints) != tc.fingerprints {
+				t.Fatalf("unexpected list sizes, got %+v", tc.rule)
 			}
-			if tc.validPrefix && tc.rule.Prefix.Bits() != tc.bits {
-				t.Fatalf("unexpected prefix length, got %+v", tc.rule)
+			for _, prefix := range tc.rule.Prefixes {
+				if prefix.Bits() != tc.prefixBits {
+					t.Fatalf("unexpected prefix %s, got %+v", prefix, tc.rule)
+				}
 			}
-			if tc.wantFingerprint && tc.rule.Fingerprint == "" {
-				t.Fatalf("expected a fingerprint, got %+v", tc.rule)
-			}
-			if !tc.wantFingerprint && tc.rule.Fingerprint != "" {
-				t.Fatalf("unexpected fingerprint, got %+v", tc.rule)
+			for _, fingerprint := range tc.rule.Fingerprints {
+				if !fingerprintPattern.MatchString(fingerprint) {
+					t.Fatalf("unexpected fingerprint %q, got %+v", fingerprint, tc.rule)
+				}
 			}
 		})
 	}
@@ -227,24 +291,18 @@ func TestLoadFileRejectsInvalidInput(t *testing.T) {
 		{name: "bad interval", old: `"check_interval": "40s"`, new: `"check_interval": "soon"`, wantErr: "load.check_interval: time:"},
 		{name: "bad repeat window", old: `"repeat_window": "10m"`, new: `"repeat_window": "later"`, wantErr: "audit.repeat_window: time:"},
 		{name: "negative repeat window", old: `"repeat_window": "10m",`, new: `"repeat_window": "-1m",`, wantErr: "must not be negative"},
-		{
-			name:    "empty whitelist rule",
-			old:     "\"whitelist\": [\n      {\"user\": \"deploy\", \"ip\": \"192.0.2.10\"}\n    ]",
-			new:     `"whitelist": [{}]`,
-			wantErr: "at least one of user, ip, or fingerprint",
-		},
-		{
-			name:    "bad fingerprint",
-			old:     `"ip": "192.0.2.10"`,
-			new:     `"fingerprint": "MD5:aa:bb"`,
-			wantErr: "fingerprint must be a SHA256",
-		},
-		{name: "bad address", old: "\"whitelist\": [\n", new: "\"whitelist\": [{\"ip\": \"999.1.1.1\"},\n", wantErr: "CIDR prefix"},
+		{name: "bad address", old: "\"whitelist\": [\n", new: "\"whitelist\": [{\"ip\": [\"999.1.1.1\"]},\n", wantErr: "ip[0] must be an address or a CIDR prefix"},
 		{
 			name:    "prefix with host bits",
 			old:     "\"whitelist\": [\n      {\"user\": \"deploy\"",
-			new:     "\"whitelist\": [\n      {\"ip\": \"192.0.2.9/24\"},\n      {\"user\": \"deploy\"",
-			wantErr: "host bits",
+			new:     "\"whitelist\": [\n      {\"ip\": [\"192.0.2.9/24\"]},\n      {\"user\": \"deploy\"",
+			wantErr: "ip[0] must not contain host bits",
+		},
+		{
+			name:    "repeated whitelist user",
+			old:     "\"whitelist\": [\n      {\"user\": \"deploy\", \"ip\": [\"192.0.2.10\"]}\n    ]",
+			new:     "\"whitelist\": [\n      {\"user\": \"deploy\", \"ip\": [\"192.0.2.10\"]},\n      {\"user\": \"deploy\", \"ip\": [\"192.0.2.11\"]}\n    ]",
+			wantErr: `audit.whitelist[1]: user "deploy" is already listed in audit.whitelist[0]`,
 		},
 		{name: "bad user", old: `{"user": "deploy"`, new: `{"user": "Bad User"`, wantErr: "user must be a valid account name"},
 		{
@@ -288,6 +346,34 @@ func TestLoadFileRejectsInvalidInput(t *testing.T) {
 			_, err := loadFromDir(t.Context(), dir)
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+
+	missingMatchers := []struct {
+		name string
+		old  string
+		new  string
+	}{
+		{
+			name: "empty whitelist rule",
+			old:  "\"whitelist\": [\n      {\"user\": \"deploy\", \"ip\": [\"192.0.2.10\"]}\n    ]",
+			new:  `"whitelist": [{}]`,
+		},
+		{
+			name: "user only whitelist rule",
+			old:  `, "ip": ["192.0.2.10"]`,
+			new:  "",
+		},
+	}
+	for _, tc := range missingMatchers {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := writeTrustedConfig(t, mutateConfig(t, tc.old, tc.new))
+			_, err := loadFromDir(t.Context(), dir)
+			if err == nil || !strings.Contains(err.Error(), "at least one of ip or fingerprint is required") {
+				t.Fatalf("expected missing matcher error, got %v", err)
 			}
 		})
 	}

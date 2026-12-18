@@ -276,8 +276,9 @@ func (m *Monitor) selfAlert(ctx context.Context, failures int, cause error) {
 }
 
 func (m *Monitor) whitelisted(current *login) bool {
+	addr := current.address()
 	for _, rule := range m.whitelist {
-		if rule.Matches(current.user, current.address(), current.fingerprint) {
+		if rule.Matches(current.user, addr, current.fingerprint) {
 			m.logger.Info("whitelisted SSH login", "user", current.user, "from", current.host)
 			return true
 		}

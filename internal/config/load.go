@@ -34,9 +34,9 @@ type fileAudit struct {
 }
 
 type fileWhitelist struct {
-	User        string `json:"user"`
-	IP          string `json:"ip"`
-	Fingerprint string `json:"fingerprint"`
+	User        string   `json:"user"`
+	IP          []string `json:"ip"`
+	Fingerprint []string `json:"fingerprint"`
 }
 
 func loadFileFromDir(baseDir, name string) (*Config, error) {
@@ -168,13 +168,9 @@ func buildAudit(raw fileAudit) (AuditConfig, error) {
 		window = parsed
 	}
 
-	rules := make([]WhitelistRule, 0, len(raw.Whitelist))
-	for i, entry := range raw.Whitelist {
-		rule, err := parseWhitelistRule(entry)
-		if err != nil {
-			return AuditConfig{}, fmt.Errorf("audit.whitelist[%d]: %w", i, err)
-		}
-		rules = append(rules, rule)
+	rules, err := buildWhitelistRules(raw.Whitelist)
+	if err != nil {
+		return AuditConfig{}, err
 	}
 
 	return AuditConfig{RepeatWindow: window, Whitelist: rules}, nil

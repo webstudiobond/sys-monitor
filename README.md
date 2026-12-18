@@ -53,13 +53,15 @@ The package installs no config. Create `/etc/sys-monitor/config.json` for your h
 | `load.check_interval` | `25s` | How often the load average is sampled. Minimum `5s`. |
 | `load.cooldown` | `1m` | Minimum interval between load alerts. Doubles on consecutive alerts, up to 15 minutes. |
 | `audit.repeat_window` | `0s` | Window during which duplicate alerts for the same user, source IP, and key are suppressed. `0s` disables suppression. |
-| `audit.whitelist[]` | `[]` | Accepted logins that are never reported. Fields `user`, `ip` (address or CIDR), `fingerprint` (`SHA256:…`); every set field must match. Empty means every accepted login triggers an alert. |
+| `audit.whitelist[]` | `[]` | Accepted logins that are never reported. Each rule requires at least one of `ip` (list of addresses or CIDRs) or `fingerprint` (list of `SHA256:…` digests), with an optional `user`. A login matches when the user, any listed IP, and any listed fingerprint match. Empty means every accepted login triggers an alert. |
 | `disk.mounts[]` | `/` | Mounts reported in the load alert with used space and inodes (up to 8). Each entry takes `path`, an optional `threshold_pct` (1–99) for used space, and an optional `inode_threshold_pct` (1–99) for used inodes; either enables alerts. On filesystems that report no inode count, `inode_threshold_pct` is ignored and `config validate` prints a warning. |
 | `disk.check_interval` | `5m` | How often mount usage is measured. Minimum `1m`. |
 | `disk.cooldown` | `6h` | Re-alert interval while a mount stays above its threshold. |
 | `disk.escalation_step_pct` | `5` | Percentage-point increase since the last alert that triggers a re-alert before cooldown expires. |
 | `units.watch` | off | systemd units polled for the `failed` state. Up to 32 names; omit the `units` block to disable unit monitoring. |
 | `units.check_interval` | `1m` | How often watched units are polled. Minimum `15s`. |
+
+Each `user` may appear in one whitelist rule only: list every network and key of that account in that rule. Rules without `user` may repeat. Every list takes 1–16 values, and the whole whitelist takes up to 512 `ip` and `fingerprint` values. A `/0` prefix is rejected because it would whitelist every address. A rule that sets both lists accepts any of its keys from any of its networks.
 
 Mounts outside systemd-masked paths (`/`, `/var`, `/srv`, `/mnt/...`) work out of the box as long as `sys-monitor` can traverse their parent directories. Mounts under paths hidden by `ProtectHome=yes` (`/home`, `/root`, `/run/user`) or `PrivateTmp=yes` (`/tmp`, `/var/tmp`) require a systemd drop-in; otherwise the daemon measures systemd's placeholder `tmpfs`. For `/home`, keeping `/root` and `/run/user` hidden:
 

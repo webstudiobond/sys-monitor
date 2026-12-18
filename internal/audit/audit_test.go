@@ -165,7 +165,7 @@ func TestRunSkipsWhitelistedLogins(t *testing.T) {
 		liveLogin(t, 2, "deploy", officeAddress, "laptop"),
 		liveLogin(t, 3, "root", strangerAddress, "vault"),
 	}
-	settings := Settings{ServerName: serverName, Whitelist: []config.WhitelistRule{addressRule("deploy", officeAddress)}}
+	settings := Settings{ServerName: serverName, Whitelist: []config.WhitelistRule{whitelistRule("deploy", []string{officeAddress}, nil)}}
 	h := newHarness(t, settings, newFakeSender(0))
 	h.monitor.logger = capturingLogger(&logs)
 	h.start(t, journalEpisode{lines: lines})
@@ -177,6 +177,48 @@ func TestRunSkipsWhitelistedLogins(t *testing.T) {
 	h.expectSilence(t)
 	assertLogged(t, &logs, "whitelisted SSH login")
 	h.awaitCursor(t, cursorAt(3))
+}
+
+func TestRunReportsLoginsForRulesWithoutLists(t *testing.T) {
+	t.Parallel()
+
+	lines := []string{liveLogin(t, 2, "webmaster", officeAddress, "laptop")}
+	h := newHarness(t, Settings{ServerName: serverName, Whitelist: []config.WhitelistRule{{User: "webmaster"}}}, newFakeSender(0))
+	h.start(t, journalEpisode{lines: lines})
+
+	message := h.await(t)
+	if !strings.Contains(message.Body, "User: webmaster\nIP Address: 192.0.2.10") {
+		t.Fatalf("expected the login to be reported, got %q", message.Body)
+	}
+	h.expectSilence(t)
+	h.awaitCursor(t, cursorAt(2))
+}
+
+func TestRunSkipsLoginsMatchingAnyListedNetworkOrKey(t *testing.T) {
+	t.Parallel()
+
+	var logs syncedBuffer
+	lines := []string{
+		liveLogin(t, 2, "root", officeAddress, "laptop"),
+		liveLogin(t, 3, "root", backupAddress, "phone"),
+		liveLogin(t, 4, "root", strangerAddress, "laptop"),
+		liveLogin(t, 5, "root", officeAddress, "vault"),
+	}
+	rule := whitelistRule("root",
+		[]string{officeAddress, "198.51.100.0/24"},
+		[]string{fakeFingerprint("laptop"), fakeFingerprint("phone")})
+	h := newHarness(t, Settings{ServerName: serverName, Whitelist: []config.WhitelistRule{rule}}, newFakeSender(0))
+	h.monitor.logger = capturingLogger(&logs)
+	h.start(t, journalEpisode{lines: lines})
+
+	if first := h.await(t); !strings.Contains(first.Body, "User: root\nIP Address: 203.0.113.9") {
+		t.Fatalf("expected the login from an unlisted network, got %q", first.Body)
+	}
+	if second := h.await(t); !strings.Contains(second.Body, "User: root\nIP Address: 192.0.2.10") {
+		t.Fatalf("expected the login with an unlisted key, got %q", second.Body)
+	}
+	h.expectSilence(t)
+	h.awaitCursor(t, cursorAt(5))
 }
 
 func TestRunReportsEveryLoginByDefault(t *testing.T) {
