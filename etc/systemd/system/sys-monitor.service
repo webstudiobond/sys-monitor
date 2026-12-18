@@ -22,7 +22,6 @@ UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
-BindReadOnlyPaths=-/home
 ProtectProc=default
 ProtectClock=yes
 ProtectHostname=yes

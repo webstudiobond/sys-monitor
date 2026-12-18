@@ -21,7 +21,7 @@ After a restart, logins accepted during downtime are replayed from the saved jou
 ## Security
 
 - Zero third-party Go dependencies; static binary (`CGO_ENABLED=0`) installed mode `0550` (`root:sys-monitor`), with `/etc/sys-monitor` and `/var/lib/sys-monitor` mode `0700` and `state.json` mode `0600`.
-- Runs as the unprivileged `sys-monitor` user; journal access comes from the `systemd-journal` group. The unit drops all capabilities and sets `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome` (with read-only access to `/home` for mount checks), `PrivateDevices`, `MemoryDenyWriteExecute`, `RestrictNamespaces`, `IPAddressDeny=link-local multicast`, `UMask=0077`, and a syscall allowlist of `@system-service` minus `@privileged` and `@resources`. The healthcheck unit additionally drops `systemd-journal` and sets `ProtectProc=invisible` and `ProcSubset=pid`.
+- Runs as the unprivileged `sys-monitor` user; journal access comes from the `systemd-journal` group. The unit drops all capabilities and sets `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateDevices`, `MemoryDenyWriteExecute`, `RestrictNamespaces`, `IPAddressDeny=link-local multicast`, `UMask=0077`, and a syscall allowlist of `@system-service` minus `@privileged` and `@resources`. The healthcheck unit additionally drops `systemd-journal` and sets `ProtectProc=invisible` and `ProcSubset=pid`.
 - The daemon receives its config via `LoadCredential=` and never accesses `/etc/sys-monitor` directly. Every load reads through `os.Root` with `O_NOFOLLOW`, verifies `root:root` ownership, mode `0400` (`0440` via `LoadCredential=`), and `dev`/`ino` stability against TOCTOU, and caps the file at 64 KiB. Unknown JSON keys are rejected.
 - Channel endpoints require HTTPS with TLS 1.3 and refuse redirects. Plain HTTP is allowed for loopback only, or anywhere with `allow_insecure_http`.
 - Tokens are redacted from errors before they reach the log. Message bodies are HTML-escaped for Telegram and Matrix. Non-printable bytes in process names and journal excerpts are escaped; excerpts are capped at 10 lines and 1.5 KB.
@@ -60,6 +60,16 @@ The package installs no config. Create `/etc/sys-monitor/config.json` for your h
 | `disk.escalation_step_pct` | `5` | Percentage-point increase since the last alert that triggers a re-alert before cooldown expires. |
 | `units.watch` | off | systemd units polled for the `failed` state. Up to 32 names; omit the `units` block to disable unit monitoring. |
 | `units.check_interval` | `1m` | How often watched units are polled. Minimum `15s`. |
+
+Mounts outside systemd-masked paths (`/`, `/var`, `/srv`, `/mnt/...`) work out of the box as long as `sys-monitor` can traverse their parent directories. Mounts under paths hidden by `ProtectHome=yes` (`/home`, `/root`, `/run/user`) or `PrivateTmp=yes` (`/tmp`, `/var/tmp`) require a systemd drop-in; otherwise the daemon measures systemd's placeholder `tmpfs`. For `/home`, keeping `/root` and `/run/user` hidden:
+
+```sh
+sudo install -d -m 0700 /etc/systemd/system/sys-monitor.service.d
+printf '[Service]\nProtectHome=read-only\nInaccessiblePaths=-/root -/run/user\n' | sudo tee /etc/systemd/system/sys-monitor.service.d/home.conf > /dev/null
+sudo chmod 0400 /etc/systemd/system/sys-monitor.service.d/home.conf
+sudo systemctl daemon-reload
+sudo systemctl restart sys-monitor.service
+```
 
 Channels, keyed by name:
 
