@@ -29,8 +29,9 @@ type fileDisk struct {
 }
 
 type fileDiskMount struct {
-	ThresholdPct *int   `json:"threshold_pct"`
-	Path         string `json:"path"`
+	ThresholdPct      *int   `json:"threshold_pct"`
+	InodeThresholdPct *int   `json:"inode_threshold_pct"`
+	Path              string `json:"path"`
 }
 
 func buildDisk(raw *fileDisk) (DiskConfig, error) {
@@ -126,16 +127,27 @@ func parseDiskMounts(raw []fileDiskMount) ([]DiskMountConfig, error) {
 		}
 		seen[mountPath] = struct{}{}
 
-		thresholdPct := 0
-		if entry.ThresholdPct != nil {
-			if *entry.ThresholdPct < minDiskThresholdPct || *entry.ThresholdPct > maxDiskThresholdPct {
-				return nil, fmt.Errorf("disk.mounts[%d].threshold_pct must be between %d and %d or omitted to disable alerts", i, minDiskThresholdPct, maxDiskThresholdPct)
-			}
-			thresholdPct = *entry.ThresholdPct
+		thresholdPct, err := parseDiskThreshold(entry.ThresholdPct, "threshold_pct")
+		if err != nil {
+			return nil, fmt.Errorf("disk.mounts[%d].%w", i, err)
 		}
-		mounts = append(mounts, DiskMountConfig{Path: mountPath, ThresholdPct: thresholdPct})
+		inodeThresholdPct, err := parseDiskThreshold(entry.InodeThresholdPct, "inode_threshold_pct")
+		if err != nil {
+			return nil, fmt.Errorf("disk.mounts[%d].%w", i, err)
+		}
+		mounts = append(mounts, DiskMountConfig{Path: mountPath, ThresholdPct: thresholdPct, InodeThresholdPct: inodeThresholdPct})
 	}
 	return mounts, nil
+}
+
+func parseDiskThreshold(raw *int, field string) (int, error) {
+	if raw == nil {
+		return 0, nil
+	}
+	if *raw < minDiskThresholdPct || *raw > maxDiskThresholdPct {
+		return 0, fmt.Errorf("%s must be between %d and %d or omitted to disable alerts", field, minDiskThresholdPct, maxDiskThresholdPct)
+	}
+	return *raw, nil
 }
 
 func validateMountPath(raw string) (string, error) {

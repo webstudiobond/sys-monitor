@@ -20,5 +20,5 @@ func countsFromStatfs(stats *syscall.Statfs_t) statfsCounts {
 	if size <= 0 {
 		size = stats.Bsize
 	}
-	return statfsCounts{blocks: stats.Blocks, free: stats.Bfree, avail: stats.Bavail, blockSize: size}
+	return statfsCounts{blocks: stats.Blocks, free: stats.Bfree, avail: stats.Bavail, blockSize: size, files: stats.Files, ffree: stats.Ffree}
 }

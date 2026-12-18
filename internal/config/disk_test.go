@@ -34,9 +34,10 @@ func TestLoadFileParsesDiskConfig(t *testing.T) {
     "cooldown": "0s",
     "escalation_step_pct": 10,
     "mounts": [
-      {"path": "/", "threshold_pct": 85},
+      {"path": "/", "threshold_pct": 85, "inode_threshold_pct": 90},
       {"path": "/home"},
-      {"path": "/srv/data", "threshold_pct": null}
+      {"path": "/srv/data", "threshold_pct": null, "inode_threshold_pct": null},
+      {"path": "/srv/mail", "inode_threshold_pct": 95}
     ]
   },
   "load": {`)
@@ -49,12 +50,38 @@ func TestLoadFileParsesDiskConfig(t *testing.T) {
 		t.Fatalf("unexpected disk settings: %+v", cfg.Disk)
 	}
 	wantMounts := []DiskMountConfig{
-		{Path: "/", ThresholdPct: 85},
-		{Path: "/home", ThresholdPct: 0},
-		{Path: "/srv/data", ThresholdPct: 0},
+		{Path: "/", ThresholdPct: 85, InodeThresholdPct: 90},
+		{Path: "/home"},
+		{Path: "/srv/data"},
+		{Path: "/srv/mail", InodeThresholdPct: 95},
 	}
 	if !slices.Equal(cfg.Disk.Mounts, wantMounts) {
 		t.Fatalf("expected mounts %+v, got %+v", wantMounts, cfg.Disk.Mounts)
+	}
+}
+
+func TestDiskMountConfigAlertsEnabled(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		mount DiskMountConfig
+		want  bool
+	}{
+		{name: "display only", mount: DiskMountConfig{Path: "/"}},
+		{name: "space threshold", mount: DiskMountConfig{ThresholdPct: 85}, want: true},
+		{name: "inode threshold", mount: DiskMountConfig{InodeThresholdPct: 90}, want: true},
+		{name: "both thresholds", mount: DiskMountConfig{ThresholdPct: 85, InodeThresholdPct: 90}, want: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := tc.mount.AlertsEnabled(); got != tc.want {
+				t.Fatalf("expected AlertsEnabled %v for %+v, got %v", tc.want, tc.mount, got)
+			}
+		})
 	}
 }
 
@@ -107,15 +134,17 @@ func TestLoadFileRejectsInvalidDiskConfig(t *testing.T) {
 		{name: "negative", val: "-5"},
 		{name: "hundred", val: "100"},
 	}
-	for _, tc := range badThresholds {
-		t.Run("threshold "+tc.name, func(t *testing.T) {
-			t.Parallel()
+	for _, field := range []string{"threshold_pct", "inode_threshold_pct"} {
+		for _, tc := range badThresholds {
+			t.Run(field+" "+tc.name, func(t *testing.T) {
+				t.Parallel()
 
-			doc := mutateConfig(t, `"load": {`, `"disk": {"mounts": [{"path": "/", "threshold_pct": `+tc.val+`}]}, "load": {`)
-			_, err := loadFromDir(t.Context(), writeTrustedConfig(t, doc))
-			if err == nil || !strings.Contains(err.Error(), "between 1 and 99 or omitted") {
-				t.Fatalf("expected threshold range error, got %v", err)
-			}
-		})
+				doc := mutateConfig(t, `"load": {`, `"disk": {"mounts": [{"path": "/", "`+field+`": `+tc.val+`}]}, "load": {`)
+				_, err := loadFromDir(t.Context(), writeTrustedConfig(t, doc))
+				if err == nil || !strings.Contains(err.Error(), field+" must be between 1 and 99 or omitted") {
+					t.Fatalf("expected %s range error, got %v", field, err)
+				}
+			})
+		}
 	}
 }

@@ -352,26 +352,55 @@ func TestRunWithoutArgumentsPrintsVersionAndUsage(t *testing.T) {
 func TestRunDaemonStartsDiskMonitorOnlyWhenAlertsConfigured(t *testing.T) {
 	t.Setenv("WATCHDOG_USEC", "")
 
-	noAlertsCfg := testConfig()
-	noAlertsRig := newTestRig(t, noAlertsCfg)
-	stop := noAlertsRig.runUntilCanceled(t)
-	noAlertsRig.notify.await(t, "READY=1")
-	noAlertsRig.sender.expectSilence(t)
-	if noAlertsRig.disk.checks.Load() != 0 {
-		t.Fatalf("expected disk monitor not to run for display-only mounts, got %d checks", noAlertsRig.disk.checks.Load())
+	tests := []struct {
+		name      string
+		wantPaths []string
+		mounts    []config.DiskMountConfig
+		alerts    bool
+	}{
+		{name: "display only mounts", mounts: []config.DiskMountConfig{{Path: "/"}}},
+		{
+			name:      "space threshold",
+			mounts:    []config.DiskMountConfig{{Path: "/", ThresholdPct: 85}, {Path: "/srv/docker"}},
+			wantPaths: []string{"/", "/srv/docker"},
+			alerts:    true,
+		},
+		{
+			name:      "inode threshold only",
+			mounts:    []config.DiskMountConfig{{Path: "/srv/files", InodeThresholdPct: 90}},
+			wantPaths: []string{"/srv/files"},
+			alerts:    true,
+		},
 	}
-	stop(t)
 
-	alertCfg := testConfig()
-	alertCfg.Disk.Mounts = []config.DiskMountConfig{{Path: "/", ThresholdPct: 85}, {Path: "/srv/docker"}}
-	alertRig := newTestRig(t, alertCfg)
-	alertRig.disk.alertOn = true
-	stopAlert := alertRig.runUntilCanceled(t)
-	msg := alertRig.sender.await(t)
-	if msg.Category != notify.CategoryDisk || !slices.Equal(alertRig.load.diskPaths, []string{"/", "/srv/docker"}) {
-		t.Fatalf("expected disk alert and propagated mount paths, got msg=%+v paths=%v", msg, alertRig.load.diskPaths)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig()
+			cfg.Disk.Mounts = tc.mounts
+			rig := newTestRig(t, cfg)
+			rig.disk.alertOn = tc.alerts
+			stop := rig.runUntilCanceled(t)
+
+			if !tc.alerts {
+				rig.notify.await(t, "READY=1")
+				rig.sender.expectSilence(t)
+				if rig.disk.checks.Load() != 0 {
+					t.Fatalf("expected disk monitor not to run for display-only mounts, got %d checks", rig.disk.checks.Load())
+				}
+				stop(t)
+				return
+			}
+
+			msg := rig.sender.await(t)
+			if !rig.disk.hasAlerts {
+				t.Fatalf("expected the configured thresholds %+v to enable the disk monitor", tc.mounts)
+			}
+			if msg.Category != notify.CategoryDisk || !slices.Equal(rig.load.diskPaths, tc.wantPaths) {
+				t.Fatalf("expected disk alert and propagated mount paths, got msg=%+v paths=%v", msg, rig.load.diskPaths)
+			}
+			stop(t)
+		})
 	}
-	stopAlert(t)
 }
 
 func TestRunDaemonStartsUnitMonitorOnlyWhenConfigured(t *testing.T) {

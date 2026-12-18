@@ -45,6 +45,12 @@ func TestRenderDiskUsage(t *testing.T) {
 	if got := renderDiskUsage(diskUsage{path: "/srv", freeGB: 3.9023, known: true, usedPct: 7}); got != "FS /srv: 3.90 GB free (7% used)" {
 		t.Fatalf("unexpected filesystem line: %q", got)
 	}
+	if got := renderDiskUsage(diskUsage{path: "/data", freeGB: 3.9023, known: true, usedPct: 7, inodesUsedPct: 12, inodesKnown: true}); got != "FS /data: 3.90 GB free (7% used, 12% inodes)" {
+		t.Fatalf("unexpected filesystem line with inodes: %q", got)
+	}
+	if got := renderDiskUsage(diskUsage{path: "/mnt", inodesUsedPct: 12, inodesKnown: true}); got != "FS /mnt: unknown" {
+		t.Fatalf("expected an unmeasured filesystem to stay unknown, got %q", got)
+	}
 	if got := renderDiskUsage(diskUsage{path: "/var"}); got != "FS /var: unknown" {
 		t.Fatalf("expected an unknown filesystem, got %q", got)
 	}

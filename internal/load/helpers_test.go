@@ -1,6 +1,7 @@
 package load
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"io/fs"
@@ -386,4 +387,29 @@ func (r *recordedNotifier) Send(_ context.Context, msg notify.Message) error {
 	}
 	r.msgs = append(r.msgs, msg)
 	return nil
+}
+
+func diskTitle(space, inodes bool, server string) string {
+	title := "💾 Low Disk "
+	switch {
+	case space && inodes:
+		title += "Space & Inodes"
+	case space:
+		title += "Space"
+	default:
+		title += "Inodes"
+	}
+	return title + ": " + server
+}
+
+func useRecordedLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+
+	logs := &bytes.Buffer{}
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+	t.Cleanup(func() {
+		slog.SetDefault(previous)
+	})
+	return logs
 }

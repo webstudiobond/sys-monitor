@@ -17,8 +17,8 @@ func TestCountsFromStatfs(t *testing.T) {
 	}{
 		{
 			name:   "fragment size is preferred",
-			raw:    syscall.Statfs_t{Frsize: 4096, Bsize: 4096, Blocks: 100, Bfree: 60, Bavail: 50},
-			counts: statfsCounts{blockSize: 4096, blocks: 100, free: 60, avail: 50},
+			raw:    syscall.Statfs_t{Frsize: 4096, Bsize: 4096, Blocks: 100, Bfree: 60, Bavail: 50, Files: 1000, Ffree: 400},
+			counts: statfsCounts{blockSize: 4096, blocks: 100, free: 60, avail: 50, files: 1000, ffree: 400},
 		},
 		{
 			name:   "missing fragment size falls back to the block size",

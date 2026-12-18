@@ -59,10 +59,18 @@ type DiskConfig struct {
 	EscalationStepPct int
 }
 
-// DiskMountConfig defines one monitored filesystem mountpoint and its optional alert threshold.
+// DiskMountConfig defines one monitored filesystem mountpoint and its optional alert thresholds for
+// used space and used inodes.
 type DiskMountConfig struct {
-	Path         string
-	ThresholdPct int
+	Path              string
+	ThresholdPct      int
+	InodeThresholdPct int
+}
+
+// AlertsEnabled reports whether the mount alerts on used space, used inodes, or both; otherwise it
+// only appears in the load report.
+func (m DiskMountConfig) AlertsEnabled() bool {
+	return m.ThresholdPct > 0 || m.InodeThresholdPct > 0
 }
 
 // LoadConfig keeps the settings of the high load monitor.

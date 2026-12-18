@@ -71,6 +71,9 @@ func renderDiskUsage(usage diskUsage) string {
 	if !usage.known {
 		return "FS " + label + ": unknown"
 	}
+	if usage.inodesKnown {
+		return fmt.Sprintf("FS %s: %.2f GB free (%d%% used, %d%% inodes)", label, usage.freeGB, usage.usedPct, usage.inodesUsedPct)
+	}
 	return fmt.Sprintf("FS %s: %.2f GB free (%d%% used)", label, usage.freeGB, usage.usedPct)
 }
 

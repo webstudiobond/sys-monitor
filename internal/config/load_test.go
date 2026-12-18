@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -83,8 +84,13 @@ func TestLoadFileShippedExampleStaysValid(t *testing.T) {
 		t.Fatalf("expected the example to demonstrate six channels, got %+v", cfg.Channels)
 	}
 	assertExampleRouting(t, cfg.Routing)
-	if len(cfg.Disk.Mounts) != 3 || cfg.Disk.Mounts[2].Path != "/var" || cfg.Disk.Mounts[2].ThresholdPct != 0 {
-		t.Fatalf("unexpected example disk settings: %+v", cfg.Disk)
+	wantMounts := []DiskMountConfig{
+		{Path: "/", ThresholdPct: 85, InodeThresholdPct: 90},
+		{Path: "/home", ThresholdPct: 85},
+		{Path: "/var"},
+	}
+	if !slices.Equal(cfg.Disk.Mounts, wantMounts) {
+		t.Fatalf("expected the example to demonstrate every mount mode, got %+v", cfg.Disk.Mounts)
 	}
 	if len(cfg.Units.Watch) != 2 {
 		t.Fatalf("unexpected example units settings: %+v", cfg.Units)

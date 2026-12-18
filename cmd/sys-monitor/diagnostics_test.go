@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -17,12 +18,17 @@ import (
 func TestRunConfigCmdSummarizesConfiguration(t *testing.T) {
 	t.Parallel()
 
-	rig := newTestRig(t, testConfig())
-
-	got := captureOutput(t, func(out io.Writer) error {
-		return runConfigCmd(t.Context(), []string{"validate"}, out, io.Discard, rig.env)
-	})
-	want := `configuration is valid
+	tests := []struct {
+		name       string
+		wantOut    string
+		wantErrOut string
+		warnings   []string
+		mounts     []config.DiskMountConfig
+	}{
+		{
+			name:   "display only mount",
+			mounts: []config.DiskMountConfig{{Path: "/"}},
+			wantOut: `configuration is valid
   server name:    srv
   channels:       recording
   load threshold: 4.50
@@ -32,9 +38,51 @@ func TestRunConfigCmdSummarizesConfiguration(t *testing.T) {
   watched units:  none
   repeat window:  10m0s
   whitelist:      1 rule(s)
-`
-	if got != want {
-		t.Fatalf("unexpected summary:\n%s", got)
+`,
+		},
+		{
+			name:       "inode threshold on a mount without inode count",
+			mounts:     []config.DiskMountConfig{{Path: "/", ThresholdPct: 85}, {Path: "/boot/efi", InodeThresholdPct: 95}},
+			warnings:   []string{"/boot/efi"},
+			wantErrOut: "warning: /boot/efi does not report inode counts; inode_threshold_pct is ignored\n",
+			wantOut: `configuration is valid
+  server name:    srv
+  channels:       recording
+  load threshold: 4.50
+  check interval: 25s
+  load cooldown:  1m0s
+  disk mounts:    / (>=85%), /boot/efi (inodes >=95%)
+  watched units:  none
+  repeat window:  10m0s
+  whitelist:      1 rule(s)
+`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			settings := testConfig()
+			settings.Disk.Mounts = tc.mounts
+			rig := newTestRig(t, settings)
+			var checked []config.DiskMountConfig
+			rig.env.inodeWarnings = func(mounts []config.DiskMountConfig) []string {
+				checked = mounts
+				return tc.warnings
+			}
+
+			var out, errOut strings.Builder
+			if err := runConfigCmd(t.Context(), []string{"validate"}, &out, &errOut, rig.env); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if out.String() != tc.wantOut || errOut.String() != tc.wantErrOut {
+				t.Fatalf("unexpected summary:\n%s\nstderr:\n%s", out.String(), errOut.String())
+			}
+			if !slices.Equal(checked, tc.mounts) {
+				t.Fatalf("expected every configured mount to be checked, got %+v", checked)
+			}
+		})
 	}
 }
 
@@ -49,7 +97,7 @@ func TestRunConfigCmdReportsDisabledWindows(t *testing.T) {
 	rig := newTestRig(t, settings)
 
 	got := captureOutput(t, func(out io.Writer) error {
-		return runConfigValidateCmd(t.Context(), nil, out, rig.env)
+		return runConfigValidateCmd(t.Context(), nil, out, io.Discard, rig.env)
 	})
 	if !strings.Contains(got, "  load cooldown:  off\n") || !strings.Contains(got, "  repeat window:  off\n") ||
 		!strings.Contains(got, "  disk mounts:    / (>=85%), /home (display only)\n") ||
@@ -64,7 +112,7 @@ func TestRunConfigCmdRejectsInvalidConfiguration(t *testing.T) {
 	rig := newTestRig(t, testConfig())
 	rig.env.loadConfig = failedConfigLoad
 
-	err := runConfigValidateCmd(t.Context(), nil, io.Discard, rig.env)
+	err := runConfigValidateCmd(t.Context(), nil, io.Discard, io.Discard, rig.env)
 	if err == nil || !strings.Contains(err.Error(), "configuration is invalid: configuration is missing") {
 		t.Fatalf("expected the configuration failure to surface, got %v", err)
 	}
@@ -73,7 +121,7 @@ func TestRunConfigCmdRejectsInvalidConfiguration(t *testing.T) {
 	rig.env.validateMounts = func([]string) error {
 		return errors.New(`disk mount "/hom" is not an active mountpoint`)
 	}
-	err = runConfigValidateCmd(t.Context(), nil, io.Discard, rig.env)
+	err = runConfigValidateCmd(t.Context(), nil, io.Discard, io.Discard, rig.env)
 	if err == nil || !strings.Contains(err.Error(), `configuration is invalid: disk mount "/hom"`) {
 		t.Fatalf("expected mountpoint validation error to surface, got %v", err)
 	}
@@ -82,9 +130,24 @@ func TestRunConfigCmdRejectsInvalidConfiguration(t *testing.T) {
 	rig.env.validateUnits = func(context.Context, []string) error {
 		return errors.New(`watched unit "typo.service" is not found`)
 	}
-	err = runConfigValidateCmd(t.Context(), nil, io.Discard, rig.env)
+	err = runConfigValidateCmd(t.Context(), nil, io.Discard, io.Discard, rig.env)
 	if err == nil || !strings.Contains(err.Error(), `configuration is invalid: watched unit "typo.service"`) {
 		t.Fatalf("expected watched unit validation error to surface, got %v", err)
+	}
+}
+
+func TestFormatDiskMounts(t *testing.T) {
+	t.Parallel()
+
+	mounts := []config.DiskMountConfig{
+		{Path: "/", ThresholdPct: 85, InodeThresholdPct: 90},
+		{Path: "/home", ThresholdPct: 85},
+		{Path: "/mnt/usb", InodeThresholdPct: 95},
+		{Path: "/var"},
+	}
+	want := "/ (>=85%, inodes >=90%), /home (>=85%), /mnt/usb (inodes >=95%), /var (display only)"
+	if got := formatDiskMounts(config.DiskConfig{Mounts: mounts}); got != want {
+		t.Fatalf("expected %q, got %q", want, got)
 	}
 }
 
@@ -95,7 +158,9 @@ func TestDiagnosticCommandsHelpAndArguments(t *testing.T) {
 		run  func(context.Context, []string, io.Writer, *environment) error
 		name string
 	}{
-		{name: "config validate", run: runConfigValidateCmd},
+		{name: "config validate", run: func(ctx context.Context, args []string, out io.Writer, env *environment) error {
+			return runConfigValidateCmd(ctx, args, out, io.Discard, env)
+		}},
 		{name: "test-notify", run: runTestNotifyCmd},
 		{name: "healthcheck", run: runHealthcheckCmd},
 	}

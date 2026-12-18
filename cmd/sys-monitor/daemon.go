@@ -48,6 +48,7 @@ type environment struct {
 	loadConfig     func(context.Context) (*config.Config, error)
 	validateMounts func([]string) error
 	validateUnits  func(context.Context, []string) error
+	inodeWarnings  func([]config.DiskMountConfig) []string
 	newAudit       func(cmdexec.Runner, notify.Notifier, audit.Settings) auditRun
 	newLoad        func(cmdexec.Runner, config.LoadConfig, []string, string) loadProbe
 	newDisk        func(config.DiskConfig, string) diskProbe
@@ -68,17 +69,18 @@ func hostEnvironment(runner cmdexec.Runner) *environment {
 		validateUnits: func(ctx context.Context, units []string) error {
 			return load.ValidateWatchedUnits(ctx, runner, units)
 		},
-		newAudit:     defaultAuditMonitor,
-		newLoad:      defaultLoadMonitor,
-		newDisk:      defaultDiskMonitor,
-		newUnits:     defaultUnitMonitor,
-		notify:       sdNotify,
-		now:          time.Now,
-		senders:      buildSenders,
-		runner:       runner,
-		statePath:    audit.DefaultStatePath,
-		housekeeping: housekeepingInterval,
-		staleAfter:   progressStaleAfter,
+		inodeWarnings: load.MountsWithoutInodes,
+		newAudit:      defaultAuditMonitor,
+		newLoad:       defaultLoadMonitor,
+		newDisk:       defaultDiskMonitor,
+		newUnits:      defaultUnitMonitor,
+		notify:        sdNotify,
+		now:           time.Now,
+		senders:       buildSenders,
+		runner:        runner,
+		statePath:     audit.DefaultStatePath,
+		housekeeping:  housekeepingInterval,
+		staleAfter:    progressStaleAfter,
 	}
 }
 

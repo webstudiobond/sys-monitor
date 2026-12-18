@@ -1,6 +1,6 @@
 # sys-monitor
 
-Single-binary monitor for Debian-based systems running systemd. Reports accepted SSH logins, high load, low disk space, and failed units to Telegram, Matrix, and ntfy.
+Single-binary monitor for Debian-based systems running systemd. Reports accepted SSH logins, high load, low disk space and inodes, and failed units to Telegram, Matrix, and ntfy.
 
 Opens no ports. Executes two binaries, `journalctl` and `systemctl`, by absolute path.
 
@@ -10,7 +10,7 @@ Opens no ports. Executes two binaries, `journalctl` and `systemctl`, by absolute
 | --- | --- |
 | `audit` | `sshd` accepts a login that no whitelist rule matches |
 | `load` | The 1-minute load average exceeds `threshold`, confirmed by Pressure Stall Information (PSI) when the kernel exposes it |
-| `disk` | A mount reaches `threshold_pct`; re-alerts after `cooldown`, on each `escalation_step_pct` rise, or on each 1% rise at 98% and above |
+| `disk` | A mount reaches `threshold_pct` (used space) or `inode_threshold_pct` (used inodes); re-alerts after `cooldown`, on each `escalation_step_pct` rise, or on each 1% rise at 98% and above. One alert per mount covers whichever resources are over their thresholds. |
 | `units` | A watched unit enters `failed`; once per failed invocation, with the last 10 journal lines |
 | `healthcheck` | The daemon heartbeat is over 5 minutes old or its state is unreadable; checked hourly by timer |
 
@@ -54,7 +54,7 @@ The package installs no config. Create `/etc/sys-monitor/config.json` for your h
 | `load.cooldown` | `1m` | Minimum interval between load alerts. Doubles on consecutive alerts, up to 15 minutes. |
 | `audit.repeat_window` | `0s` | Window during which duplicate alerts for the same user, source IP, and key are suppressed. `0s` disables suppression. |
 | `audit.whitelist[]` | `[]` | Accepted logins that are never reported. Fields `user`, `ip` (address or CIDR), `fingerprint` (`SHA256:…`); every set field must match. Empty means every accepted login triggers an alert. |
-| `disk.mounts[]` | `/` | Mounts reported in the load alert (up to 8). Each entry takes `path` and an optional `threshold_pct` (1–99) to enable low-space alerts. |
+| `disk.mounts[]` | `/` | Mounts reported in the load alert with used space and inodes (up to 8). Each entry takes `path`, an optional `threshold_pct` (1–99) for used space, and an optional `inode_threshold_pct` (1–99) for used inodes; either enables alerts. On filesystems that report no inode count, `inode_threshold_pct` is ignored and `config validate` prints a warning. |
 | `disk.check_interval` | `5m` | How often mount usage is measured. Minimum `1m`. |
 | `disk.cooldown` | `6h` | Re-alert interval while a mount stays above its threshold. |
 | `disk.escalation_step_pct` | `5` | Percentage-point increase since the last alert that triggers a re-alert before cooldown expires. |
@@ -116,7 +116,7 @@ sudo sys-monitor config validate
 sudo sys-monitor test-notify
 ```
 
-`config validate` checks the config, the configured mount points, and the watched units. `test-notify` sends a sample load report to every channel.
+`config validate` checks the config, the configured mount points, and the watched units, and warns on stderr when an `inode_threshold_pct` is set on a filesystem that reports no inode count. `test-notify` sends a sample load report to every channel.
 
 ## Activation
 

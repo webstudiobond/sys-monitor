@@ -36,14 +36,14 @@ func runConfigCmd(ctx context.Context, args []string, out, errOut io.Writer, env
 		printUsage(out)
 		return nil
 	case subcommand == "validate":
-		return runConfigValidateCmd(ctx, rest, out, env)
+		return runConfigValidateCmd(ctx, rest, out, errOut, env)
 	default:
 		printUsage(errOut)
 		return fmt.Errorf("unknown config subcommand %q", subcommand)
 	}
 }
 
-func runConfigValidateCmd(ctx context.Context, args []string, out io.Writer, env *environment) error {
+func runConfigValidateCmd(ctx context.Context, args []string, out, errOut io.Writer, env *environment) error {
 	help, err := parseArguments("config validate", args, out)
 	if err != nil || help {
 		return err
@@ -71,6 +71,9 @@ func runConfigValidateCmd(ctx context.Context, args []string, out io.Writer, env
 	writeFormatted(out, "  watched units:  %s\n", formatWatchedUnits(settings.Units))
 	writeFormatted(out, "  repeat window:  %s\n", formatWindow(settings.Audit.RepeatWindow))
 	writeFormatted(out, "  whitelist:      %d rule(s)\n", len(settings.Audit.Whitelist))
+	for _, path := range env.inodeWarnings(settings.Disk.Mounts) {
+		writeFormatted(errOut, "warning: %s does not report inode counts; inode_threshold_pct is ignored\n", path)
+	}
 	return nil
 }
 
@@ -84,13 +87,22 @@ func formatWatchedUnits(units config.UnitsConfig) string {
 func formatDiskMounts(disk config.DiskConfig) string {
 	parts := make([]string, 0, len(disk.Mounts))
 	for _, mount := range disk.Mounts {
-		if mount.ThresholdPct > 0 {
-			parts = append(parts, fmt.Sprintf("%s (>=%d%%)", mount.Path, mount.ThresholdPct))
-			continue
-		}
-		parts = append(parts, mount.Path+" (display only)")
+		parts = append(parts, fmt.Sprintf("%s (%s)", mount.Path, formatDiskThresholds(mount)))
 	}
 	return strings.Join(parts, ", ")
+}
+
+func formatDiskThresholds(mount config.DiskMountConfig) string {
+	switch {
+	case mount.ThresholdPct > 0 && mount.InodeThresholdPct > 0:
+		return fmt.Sprintf(">=%d%%, inodes >=%d%%", mount.ThresholdPct, mount.InodeThresholdPct)
+	case mount.InodeThresholdPct > 0:
+		return fmt.Sprintf("inodes >=%d%%", mount.InodeThresholdPct)
+	case mount.ThresholdPct > 0:
+		return fmt.Sprintf(">=%d%%", mount.ThresholdPct)
+	default:
+		return "display only"
+	}
 }
 
 func formatWindow(window time.Duration) string {

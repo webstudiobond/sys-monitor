@@ -33,7 +33,8 @@
     "mounts": [
       {
         "path": "/",
-        "threshold_pct": 85
+        "threshold_pct": 85,
+        "inode_threshold_pct": 90
       },
       {
         "path": "/home",

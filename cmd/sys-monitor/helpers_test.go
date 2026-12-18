@@ -294,6 +294,9 @@ func newTestRig(t *testing.T, settings *config.Config) *testRig {
 		validateUnits: func(context.Context, []string) error {
 			return nil
 		},
+		inodeWarnings: func([]config.DiskMountConfig) []string {
+			return nil
+		},
 		newAudit: func(_ cmdexec.Runner, notifier notify.Notifier, current audit.Settings) auditRun {
 			rig.audit.notifier = notifier
 			rig.audit.settings = current
@@ -309,7 +312,7 @@ func newTestRig(t *testing.T, settings *config.Config) *testRig {
 			rig.disk.mounts = current.Mounts
 			rig.disk.server = server
 			for _, mount := range current.Mounts {
-				if mount.ThresholdPct > 0 {
+				if mount.AlertsEnabled() {
 					rig.disk.hasAlerts = true
 					break
 				}
