@@ -39,6 +39,7 @@ func TestRunConfigCmdSummarizesConfiguration(t *testing.T) {
   repeat window:  10m0s
   whitelist:      1 rule(s)
   oom monitoring: on, window 15m0s
+  reboot alerts:  on
 `,
 		},
 		{
@@ -57,6 +58,7 @@ func TestRunConfigCmdSummarizesConfiguration(t *testing.T) {
   repeat window:  10m0s
   whitelist:      1 rule(s)
   oom monitoring: on, window 15m0s
+  reboot alerts:  on
 `,
 		},
 	}
@@ -122,6 +124,21 @@ func TestRunConfigCmdReportsDisabledOOMMonitoring(t *testing.T) {
 	})
 	if !strings.Contains(got, "  oom monitoring: off\n") {
 		t.Fatalf("expected OOM monitoring to be reported as off, got %q", got)
+	}
+}
+
+func TestRunConfigCmdReportsDisabledRebootReports(t *testing.T) {
+	t.Parallel()
+
+	settings := testConfig()
+	settings.Reboot = config.RebootConfig{}
+	rig := newTestRig(t, settings)
+
+	got := captureOutput(t, func(out io.Writer) error {
+		return runConfigValidateCmd(t.Context(), nil, out, io.Discard, rig.env)
+	})
+	if !strings.Contains(got, "  reboot alerts:  off\n") {
+		t.Fatalf("expected reboot reports to be reported as off, got %q", got)
 	}
 }
 

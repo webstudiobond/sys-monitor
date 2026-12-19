@@ -22,6 +22,7 @@ import (
 	"github.com/webstudiobond/sys-monitor/internal/kernel"
 	"github.com/webstudiobond/sys-monitor/internal/notify"
 	"github.com/webstudiobond/sys-monitor/internal/oom"
+	"github.com/webstudiobond/sys-monitor/internal/reboot"
 	"github.com/webstudiobond/sys-monitor/internal/state"
 )
 
@@ -49,8 +50,9 @@ func testConfig() *config.Config {
 			EscalationStepPct: 5,
 			Mounts:            []config.DiskMountConfig{{Path: "/"}},
 		},
-		Audit: config.AuditConfig{RepeatWindow: 10 * time.Minute, Whitelist: []config.WhitelistRule{{User: "deploy"}}},
-		OOM:   config.OOMConfig{Enabled: true, Window: 15 * time.Minute},
+		Audit:  config.AuditConfig{RepeatWindow: 10 * time.Minute, Whitelist: []config.WhitelistRule{{User: "deploy"}}},
+		OOM:    config.OOMConfig{Enabled: true, Window: 15 * time.Minute},
+		Reboot: config.RebootConfig{Enabled: true},
 		Channels: []config.ChannelConfig{
 			{
 				Name: "ntfy-main",
@@ -181,6 +183,29 @@ func (k *fakeKernelRun) Run(ctx context.Context, progress func()) {
 		progress()
 	}
 	close(k.started)
+	<-ctx.Done()
+}
+
+type fakeRebootRun struct {
+	started   chan struct{}
+	monitors  chan struct{}
+	notifier  notify.Notifier
+	settings  reboot.Settings
+	observed  atomic.Bool
+	premature atomic.Bool
+}
+
+func (r *fakeRebootRun) Observe() {
+	r.observed.Store(true)
+	select {
+	case <-r.monitors:
+		r.premature.Store(true)
+	default:
+	}
+}
+
+func (r *fakeRebootRun) Run(ctx context.Context) {
+	close(r.started)
 	<-ctx.Done()
 }
 
@@ -315,6 +340,7 @@ type testRig struct {
 	units  *fakeUnitProbe
 	audit  *fakeAuditRun
 	kernel *fakeKernelRun
+	reboot *fakeRebootRun
 	notify *notifyRecorder
 	sender *recordingSender
 }
@@ -331,6 +357,7 @@ func newTestRig(t *testing.T, settings *config.Config) *testRig {
 		notify: newNotifyRecorder(),
 		sender: newRecordingSender(),
 	}
+	rig.reboot = &fakeRebootRun{started: make(chan struct{}), monitors: rig.audit.started}
 	rig.env = &environment{
 		loadConfig: func(context.Context) (*config.Config, error) {
 			return settings, nil
@@ -354,6 +381,11 @@ func newTestRig(t *testing.T, settings *config.Config) *testRig {
 			rig.kernel.settings = current
 			rig.kernel.sink = sink
 			return rig.kernel
+		},
+		newReboot: func(notifier notify.Notifier, current reboot.Settings) rebootRun {
+			rig.reboot.notifier = notifier
+			rig.reboot.settings = current
+			return rig.reboot
 		},
 		newLoad: func(_ cmdexec.Runner, current config.LoadConfig, diskPaths []string, server string) loadProbe {
 			rig.load.settings = current
@@ -408,7 +440,7 @@ func (r *testRig) runUntilFlagged(t *testing.T, flag string) func(*testing.T) {
 func (r *testRig) seedState(t *testing.T, savedAt time.Time) {
 	t.Helper()
 
-	if err := state.Save(r.env.statePath, state.State{SavedAt: savedAt}); err != nil {
+	if err := state.Save(r.env.statePath, &state.State{SavedAt: savedAt}); err != nil {
 		t.Fatalf("seed state: %v", err)
 	}
 }

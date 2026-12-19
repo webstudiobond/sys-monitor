@@ -44,6 +44,7 @@ type Config struct {
 	Disk       DiskConfig
 	Load       LoadConfig
 	OOM        OOMConfig
+	Reboot     RebootConfig
 }
 
 // UnitsConfig keeps the settings of watched systemd unit failure monitoring.
@@ -94,6 +95,11 @@ type OOMConfig struct {
 	Window  time.Duration
 }
 
+// RebootConfig keeps the settings of the host reboot monitor.
+type RebootConfig struct {
+	Enabled bool
+}
+
 // ChannelConfig describes one named notification destination.
 type ChannelConfig struct {
 	Telegram TelegramConfig
@@ -133,6 +139,7 @@ type RoutingConfig struct {
 	Disk        *RouteRule
 	Units       *RouteRule
 	OOM         *RouteRule
+	Reboot      *RouteRule
 	Healthcheck *RouteRule
 }
 

@@ -171,6 +171,9 @@ func TestLoadFileShippedExampleStaysValid(t *testing.T) {
 	if !cfg.OOM.Enabled || cfg.OOM.Window != 15*time.Minute {
 		t.Fatalf("unexpected example OOM settings: %+v", cfg.OOM)
 	}
+	if !cfg.Reboot.Enabled {
+		t.Fatalf("unexpected example reboot settings: %+v", cfg.Reboot)
+	}
 }
 
 func assertExampleRouting(t *testing.T, routing RoutingConfig) {
@@ -186,6 +189,7 @@ func assertExampleRouting(t *testing.T, routing RoutingConfig) {
 		{name: "disk", rule: routing.Disk},
 		{name: "units", rule: routing.Units},
 		{name: "oom", rule: routing.OOM},
+		{name: "reboot", rule: routing.Reboot},
 		{name: "healthcheck", rule: routing.Healthcheck},
 	}
 	for _, tc := range rules {

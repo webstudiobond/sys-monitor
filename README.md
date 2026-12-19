@@ -1,6 +1,6 @@
 # sys-monitor
 
-Single-binary monitor for Debian-based systems running systemd. Reports accepted SSH logins, high load, low disk space and inodes, failed units, and OOM kills to Telegram, Matrix, and ntfy.
+Single-binary monitor for Debian-based systems running systemd. Reports accepted SSH logins, high load, low disk space and inodes, failed units, OOM kills, and host reboots to Telegram, Matrix, and ntfy.
 
 Opens no ports. Executes two binaries, `journalctl` and `systemctl`, by absolute path.
 
@@ -13,11 +13,14 @@ Opens no ports. Executes two binaries, `journalctl` and `systemctl`, by absolute
 | `disk` | A mount reaches `threshold_pct` (used space) or `inode_threshold_pct` (used inodes); re-alerts after `cooldown`, on each `escalation_step_pct` rise, or on each 1% rise at 98% and above. One alert per mount covers whichever resources are over their thresholds. |
 | `units` | A watched unit enters `failed`; once per failed invocation, with the last 10 journal lines |
 | `oom` | The kernel out-of-memory killer kills a process. The first kill after a quiet period is reported in detail; kills that follow within `oom.window` are condensed into one summary |
+| `reboot` | The host booted again. Every change of the kernel boot ID is reported once, with the boot time, uptime, and the last heartbeat of the previous boot |
 | `healthcheck` | The daemon heartbeat is over 5 minutes old or its state is unreadable; checked hourly by timer |
 
 The `load` alert carries a one-second sample: CPU, memory, swap, disk and network throughput, filesystem usage, PSI, and the top five processes. Repeated `load` alerts back off from `cooldown` to 15 minutes.
 
 The `oom` alert names the victim, its memory, the memory cgroup, and the process that invoked the killer. When a service is killed, its unit usually fails too, so a `units` alert follows.
+
+The `reboot` alert knows a clean shutdown only from the daemon's own stop: systemd stops the daemon before a reboot or power-off, while a crash, kernel panic, or hypervisor reset leaves no stop behind. The title is `Reboot` after a clean stop and `Unexpected Reboot` without one. The first start records the boot ID without an alert. A report that cannot be delivered is retried after every daemon start; if the host boots again before it is delivered, only the latest boot is reported.
 
 After a restart, logins accepted during downtime are replayed from the saved journal cursor, condensed into a single summary if more than 20 occurred or downtime exceeded 10 minutes. OOM kills from the downtime are replayed the same way from the saved kernel journal cursor: the first in detail, the rest as one summary. The first start follows the live kernel journal and reports nothing from before it.
 
@@ -29,7 +32,7 @@ After a restart, logins accepted during downtime are replayed from the saved jou
 - Channel endpoints require HTTPS with TLS 1.3 and refuse redirects. Plain HTTP is allowed for loopback only, or anywhere with `allow_insecure_http`.
 - Tokens are redacted from errors before they reach the log. Message bodies are HTML-escaped for Telegram and Matrix. Non-printable bytes in process names, kernel messages, and journal excerpts are escaped; excerpts are capped at 10 lines and 1.5 KB.
 - The systemd watchdog is pinged only while the load, SSH, and kernel journal monitors are progressing; the kernel journal monitor is required while OOM monitoring is on, so systemd restarts a stalled daemon.
-- State (journal cursors, heartbeat, reported failures) is capped at 64 KiB, written atomically, and survives restarts.
+- State (journal cursors, heartbeat, reported failures, boot ID) is capped at 64 KiB, written atomically, and survives restarts.
 
 ## Install
 
@@ -65,6 +68,7 @@ The package installs no config. Create `/etc/sys-monitor/config.json` for your h
 | `units.check_interval` | `1m` | How often watched units are polled. Minimum `15s`. |
 | `oom.enabled` | `true` | Reports processes killed by the kernel out-of-memory killer. |
 | `oom.window` | `15m` | Period in which kills that follow a reported one are condensed into one summary. Doubles after each busy window, up to 1 hour. `1m`–`1h`; `0s` reports every kill on its own. |
+| `reboot.enabled` | `true` | Reports every new boot of the host. |
 
 Each `user` may appear in one whitelist rule only: list every network and key of that account in that rule. Rules without `user` may repeat. Every list takes 1–16 values, and the whole whitelist takes up to 512 `ip` and `fingerprint` values. A `/0` prefix is rejected because it would whitelist every address. A rule that sets both lists accepts any of its keys from any of its networks.
 
@@ -97,16 +101,16 @@ Routing:
 
 | Key | Description |
 | --- | --- |
-| `routing.<category>` | Delivery rule for one category: `audit`, `load`, `disk`, `units`, `oom`, `healthcheck`, or `default`. |
+| `routing.<category>` | Delivery rule for one category: `audit`, `load`, `disk`, `units`, `oom`, `reboot`, `healthcheck`, or `default`. |
 | `routing.<category>.channels` | Primary destinations. Required, at least one. |
 | `routing.<category>.fallback` | Destinations tried only when every primary channel fails. Optional. |
 | `routing.<category>.escalate.after` | Number of alerts within `window` that triggers escalation. At least 2. |
 | `routing.<category>.escalate.window` | Period the alert count is measured over. |
 | `routing.<category>.escalate.channels` | Destinations added once escalation triggers. |
 
-A category without a rule follows `default`; without a `routing` block every channel receives every alert. `healthcheck` does not support `escalate`. `fallback` and `escalate.channels` must not overlap with `channels` or with each other.
+A category without a rule follows `default`; without a `routing` block every channel receives every alert. `healthcheck` and `reboot` do not support `escalate`. `fallback` and `escalate.channels` must not overlap with `channels` or with each other.
 
-Partial delivery failures are retried per channel with backoff from 5 seconds to 5 minutes. `audit` and `oom` alerts are retried until delivered.
+Partial delivery failures are retried per channel with backoff from 5 seconds to 5 minutes. `audit`, `oom`, and `reboot` alerts are retried until delivered.
 
 Create and fill in the file:
 

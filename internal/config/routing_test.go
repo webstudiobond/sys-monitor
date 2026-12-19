@@ -45,6 +45,10 @@ func TestBuildMultipleNamedChannelsOfSameType(t *testing.T) {
     "oom": {
       "channels": ["ntfy-load"]
     },
+    "reboot": {
+      "channels": ["mx-sec"],
+      "fallback": ["tg-oncall"]
+    },
     "healthcheck": {
       "channels": ["tg-oncall"]
     }
@@ -72,6 +76,7 @@ func TestBuildMultipleNamedChannelsOfSameType(t *testing.T) {
 		"load":        cfg.Routing.Load,
 		"disk":        cfg.Routing.Disk,
 		"units":       cfg.Routing.Units,
+		"reboot":      cfg.Routing.Reboot,
 		"healthcheck": cfg.Routing.Healthcheck,
 	}
 	for name, rule := range others {
@@ -179,6 +184,11 @@ func TestRoutingRejectsInvalidRules(t *testing.T) {
 			name:    "escalation on healthcheck rejected",
 			routing: `"healthcheck": {"channels": ["ch-a"], "escalate": {"after": 2, "window": "5m", "channels": ["ch-b"]}}`,
 			wantErr: "routing.healthcheck.escalate is not supported",
+		},
+		{
+			name:    "escalation on reboot rejected",
+			routing: `"reboot": {"channels": ["ch-a"], "escalate": {"after": 2, "window": "5m", "channels": ["ch-b"]}}`,
+			wantErr: "routing.reboot.escalate is not supported for one-shot reboot reports",
 		},
 		{
 			name:    "escalation after below two",

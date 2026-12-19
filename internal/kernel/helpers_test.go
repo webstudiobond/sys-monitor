@@ -298,7 +298,7 @@ func (h *harness) trackStart() func() time.Time {
 func (h *harness) seed(t *testing.T, kernelCursor string, savedAt time.Time) {
 	t.Helper()
 
-	if err := state.Save(h.path, state.State{Cursor: sshCursor, KernelCursor: kernelCursor, SavedAt: savedAt}); err != nil {
+	if err := state.Save(h.path, &state.State{Cursor: sshCursor, KernelCursor: kernelCursor, SavedAt: savedAt}); err != nil {
 		t.Fatalf("seed state: %v", err)
 	}
 }

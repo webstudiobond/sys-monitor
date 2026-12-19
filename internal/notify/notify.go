@@ -30,6 +30,7 @@ const (
 	CategoryDisk        Category = "disk"
 	CategoryUnits       Category = "units"
 	CategoryOOM         Category = "oom"
+	CategoryReboot      Category = "reboot"
 	CategoryHealthcheck Category = "healthcheck"
 )
 

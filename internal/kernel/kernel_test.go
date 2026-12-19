@@ -9,7 +9,6 @@ import (
 
 	"github.com/webstudiobond/sys-monitor/internal/journal"
 	"github.com/webstudiobond/sys-monitor/internal/notify"
-	"github.com/webstudiobond/sys-monitor/internal/state"
 )
 
 func TestNewMonitorUsesSettingsAndIntervals(t *testing.T) {
@@ -43,7 +42,7 @@ func TestElapsed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			if got := elapsed(state.State{SavedAt: tc.savedAt}, started); got != tc.want {
+			if got := elapsed(tc.savedAt, started); got != tc.want {
 				t.Fatalf("expected %s, got %s", tc.want, got)
 			}
 		})

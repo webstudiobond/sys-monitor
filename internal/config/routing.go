@@ -46,6 +46,7 @@ type fileRouting struct {
 	Disk        *fileRouteRule `json:"disk"`
 	Units       *fileRouteRule `json:"units"`
 	OOM         *fileRouteRule `json:"oom"`
+	Reboot      *fileRouteRule `json:"reboot"`
 	Healthcheck *fileRouteRule `json:"healthcheck"`
 }
 
@@ -181,23 +182,24 @@ func buildRouting(raw *fileRouting, known map[string]struct{}) (RoutingConfig, e
 
 	var cfg RoutingConfig
 	for _, entry := range []struct {
-		target **RouteRule
-		src    *fileRouteRule
-		scope  string
-		allow  bool
+		target  **RouteRule
+		src     *fileRouteRule
+		oneShot string
+		scope   string
 	}{
-		{target: &cfg.Default, src: raw.Default, scope: "routing.default", allow: true},
-		{target: &cfg.Audit, src: raw.Audit, scope: "routing.audit", allow: true},
-		{target: &cfg.Load, src: raw.Load, scope: "routing.load", allow: true},
-		{target: &cfg.Disk, src: raw.Disk, scope: "routing.disk", allow: true},
-		{target: &cfg.Units, src: raw.Units, scope: "routing.units", allow: true},
-		{target: &cfg.OOM, src: raw.OOM, scope: "routing.oom", allow: true},
-		{target: &cfg.Healthcheck, src: raw.Healthcheck, scope: "routing.healthcheck", allow: false},
+		{target: &cfg.Default, src: raw.Default, scope: "routing.default"},
+		{target: &cfg.Audit, src: raw.Audit, scope: "routing.audit"},
+		{target: &cfg.Load, src: raw.Load, scope: "routing.load"},
+		{target: &cfg.Disk, src: raw.Disk, scope: "routing.disk"},
+		{target: &cfg.Units, src: raw.Units, scope: "routing.units"},
+		{target: &cfg.OOM, src: raw.OOM, scope: "routing.oom"},
+		{target: &cfg.Reboot, src: raw.Reboot, scope: "routing.reboot", oneShot: "reboot reports"},
+		{target: &cfg.Healthcheck, src: raw.Healthcheck, scope: "routing.healthcheck", oneShot: "healthchecks"},
 	} {
 		if entry.src == nil {
 			continue
 		}
-		rule, err := buildRouteRule(entry.scope, entry.src, known, entry.allow)
+		rule, err := buildRouteRule(entry.scope, entry.src, known, entry.oneShot)
 		if err != nil {
 			return RoutingConfig{}, err
 		}
@@ -206,7 +208,7 @@ func buildRouting(raw *fileRouting, known map[string]struct{}) (RoutingConfig, e
 	return cfg, nil
 }
 
-func buildRouteRule(scope string, raw *fileRouteRule, known map[string]struct{}, allowEscalation bool) (*RouteRule, error) {
+func buildRouteRule(scope string, raw *fileRouteRule, known map[string]struct{}, oneShot string) (*RouteRule, error) {
 	channels, primarySet, err := validateChannelList(scope+".channels", raw.Channels, known, true)
 	if err != nil {
 		return nil, err
@@ -215,8 +217,8 @@ func buildRouteRule(scope string, raw *fileRouteRule, known map[string]struct{},
 	var escalate *EscalationRule
 	var escalateSet map[string]struct{}
 	if raw.Escalate != nil {
-		if !allowEscalation {
-			return nil, fmt.Errorf("%s.escalate is not supported for one-shot healthchecks", scope)
+		if oneShot != "" {
+			return nil, fmt.Errorf("%s.escalate is not supported for one-shot %s", scope, oneShot)
 		}
 		escalate, escalateSet, err = buildEscalationRule(scope+".escalate", raw.Escalate, known, primarySet)
 		if err != nil {

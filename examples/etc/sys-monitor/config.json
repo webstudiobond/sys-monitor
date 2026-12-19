@@ -56,6 +56,9 @@
     "enabled": true,
     "window": "15m"
   },
+  "reboot": {
+    "enabled": true
+  },
   "channels": {
     "ntfy-ssh": {
       "type": "ntfy",
@@ -125,6 +128,10 @@
       "fallback": ["tg-fallback"]
     },
     "oom": {
+      "channels": ["matrix-ops"],
+      "fallback": ["tg-fallback"]
+    },
+    "reboot": {
       "channels": ["matrix-ops"],
       "fallback": ["tg-fallback"]
     },

@@ -94,7 +94,7 @@ func NewMonitor(runner cmdexec.Runner, notifier notify.Notifier, settings Settin
 func (m *Monitor) Run(ctx context.Context, progress func()) {
 	saved := m.saved()
 	started := m.clock()
-	m.downtime = elapsed(saved, started)
+	m.downtime = elapsed(saved.SavedAt, started)
 	current := position{seen: saved.KernelCursor, acked: saved.KernelCursor, persisted: saved.KernelCursor}
 	missed := journal.NewBacklog(m.downtime, saved.KernelCursor != "")
 
@@ -127,11 +127,11 @@ func (m *Monitor) saved() state.State {
 	return saved
 }
 
-func elapsed(saved state.State, started time.Time) time.Duration {
-	if saved.SavedAt.IsZero() {
+func elapsed(savedAt, started time.Time) time.Duration {
+	if savedAt.IsZero() {
 		return 0
 	}
-	return max(started.Sub(saved.SavedAt), 0)
+	return max(started.Sub(savedAt), 0)
 }
 
 func (m *Monitor) recover(current *position, started, resumeSince time.Time, alert, cursorCleared bool) (time.Time, bool) {

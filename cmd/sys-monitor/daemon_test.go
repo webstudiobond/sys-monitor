@@ -16,6 +16,7 @@ import (
 	"github.com/webstudiobond/sys-monitor/internal/load"
 	"github.com/webstudiobond/sys-monitor/internal/notify"
 	"github.com/webstudiobond/sys-monitor/internal/oom"
+	"github.com/webstudiobond/sys-monitor/internal/reboot"
 	"github.com/webstudiobond/sys-monitor/internal/state"
 )
 
@@ -58,6 +59,7 @@ func TestBuildRoutingConvertsRules(t *testing.T) {
 		Audit:       &config.RouteRule{Channels: []string{"ntfy-ssh"}},
 		Disk:        &config.RouteRule{Channels: []string{"ntfy-disk"}},
 		OOM:         &config.RouteRule{Channels: []string{"ntfy-oom"}},
+		Reboot:      &config.RouteRule{Channels: []string{"ntfy-reboot"}},
 		Healthcheck: &config.RouteRule{Channels: []string{"tg-backup"}},
 	}
 	got := buildRouting(cfg)
@@ -65,7 +67,7 @@ func TestBuildRoutingConvertsRules(t *testing.T) {
 		t.Fatalf("unexpected default route: %+v", got.Default)
 	}
 	if got.ByCategory[notify.CategoryAudit] == nil || got.ByCategory[notify.CategoryDisk] == nil || got.ByCategory[notify.CategoryHealthcheck] == nil ||
-		got.ByCategory[notify.CategoryLoad] != nil || got.ByCategory[notify.CategoryOOM] == nil {
+		got.ByCategory[notify.CategoryLoad] != nil || got.ByCategory[notify.CategoryOOM] == nil || got.ByCategory[notify.CategoryReboot] == nil {
 		t.Fatalf("unexpected category routes: %+v", got.ByCategory)
 	}
 }
@@ -77,6 +79,7 @@ func TestDefaultMonitorsReadTheHost(t *testing.T) {
 	diskMonitor := defaultDiskMonitor(config.DiskConfig{CheckInterval: 5 * time.Minute}, "")
 	auditMonitor := defaultAuditMonitor(nil, nil, audit.Settings{})
 	kernelMonitor := defaultKernelMonitor(nil, nil, kernel.Settings{}, oom.Settings{})
+	rebootMonitor := defaultRebootMonitor(nil, reboot.Settings{})
 	if _, ok := loadMonitor.(*load.Monitor); !ok {
 		t.Fatalf("expected the host load monitor, got %T", loadMonitor)
 	}
@@ -88,6 +91,9 @@ func TestDefaultMonitorsReadTheHost(t *testing.T) {
 	}
 	if _, ok := kernelMonitor.(*kernel.Monitor); !ok {
 		t.Fatalf("expected the host kernel journal monitor, got %T", kernelMonitor)
+	}
+	if _, ok := rebootMonitor.(*reboot.Monitor); !ok {
+		t.Fatalf("expected the host reboot monitor, got %T", rebootMonitor)
 	}
 	unitMonitor := defaultUnitMonitor(nil, config.UnitsConfig{CheckInterval: time.Minute, Watch: []string{"backup.service"}}, "", "")
 	if _, ok := unitMonitor.(*load.UnitMonitor); !ok {
@@ -402,6 +408,51 @@ func TestRunDaemonStartsKernelMonitorOnlyWhenOOMIsEnabled(t *testing.T) {
 	case <-time.After(80 * time.Millisecond):
 	}
 	stopDisabled(t)
+}
+
+func TestRunDaemonStartsRebootMonitorOnlyWhenEnabled(t *testing.T) {
+	t.Setenv("WATCHDOG_USEC", "")
+
+	enabled := newTestRig(t, testConfig())
+	stop := enabled.runUntilCanceled(t)
+	select {
+	case <-enabled.reboot.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected the reboot monitor to start")
+	}
+	if !enabled.reboot.observed.Load() || enabled.reboot.premature.Load() {
+		t.Fatal("expected the running boot to be observed before the other monitors start")
+	}
+	if enabled.reboot.settings.ServerName != testServerName || enabled.reboot.settings.StatePath != enabled.env.statePath || enabled.reboot.notifier == nil {
+		t.Fatalf("unexpected reboot monitor wiring: %+v", enabled.reboot)
+	}
+	stop(t)
+
+	settings := testConfig()
+	settings.Reboot = config.RebootConfig{}
+	disabled := newTestRig(t, settings)
+	stopDisabled := disabled.runUntilCanceled(t)
+	disabled.notify.await(t, "READY=1")
+	select {
+	case <-disabled.reboot.started:
+		t.Fatal("expected no reboot monitor while reboot reports are disabled")
+	case <-time.After(80 * time.Millisecond):
+	}
+	if disabled.reboot.observed.Load() {
+		t.Fatal("expected the running boot to stay unobserved while reboot reports are disabled")
+	}
+	stopDisabled(t)
+}
+
+func TestRunDaemonRunsTheHostRebootMonitor(t *testing.T) {
+	t.Setenv("WATCHDOG_USEC", "")
+
+	rig := newTestRig(t, testConfig())
+	rig.env.newReboot = defaultRebootMonitor
+
+	stop := rig.runUntilCanceled(t)
+	rig.notify.await(t, "READY=1")
+	assertSystemdHandshake(t, rig, stop)
 }
 
 func TestRunDaemonWithholdsWatchdogPingsFromSilentKernelMonitor(t *testing.T) {

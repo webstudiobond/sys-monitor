@@ -143,7 +143,7 @@ func TestUnitMonitorAlertsOnceAndPersistsAcrossRestart(t *testing.T) {
 
 	statePath := filepath.Join(t.TempDir(), "state.json")
 	savedAt := time.Date(2026, time.July, 10, 9, 0, 0, 0, time.UTC)
-	if err := state.Save(statePath, state.State{Cursor: "cursor-persist", SavedAt: savedAt}); err != nil {
+	if err := state.Save(statePath, &state.State{Cursor: "cursor-persist", SavedAt: savedAt}); err != nil {
 		t.Fatalf("seed state: %v", err)
 	}
 
@@ -225,7 +225,7 @@ func TestUnitMonitorClearsStateOnRecoveryAndAlertsNewFailure(t *testing.T) {
 	} {
 		statePath := filepath.Join(t.TempDir(), "state.json")
 		savedAt := time.Date(2026, time.July, 10, 9, 0, 0, 0, time.UTC)
-		if err := state.Save(statePath, state.State{
+		if err := state.Save(statePath, &state.State{
 			Cursor:      "cursor-recover",
 			SavedAt:     savedAt,
 			FailedUnits: map[string]string{tc.unit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},

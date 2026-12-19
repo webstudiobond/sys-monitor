@@ -18,6 +18,7 @@ type fileConfig struct {
 	Disk       *fileDisk                  `json:"disk"`
 	Units      *fileUnits                 `json:"units"`
 	OOM        *fileOOM                   `json:"oom"`
+	Reboot     *fileReboot                `json:"reboot"`
 	Load       fileLoad                   `json:"load"`
 	ServerName string                     `json:"server_name"`
 	Audit      fileAudit                  `json:"audit"`
@@ -125,6 +126,7 @@ func buildConfig(raw *fileConfig) (*Config, error) {
 		Disk:       diskCfg,
 		Units:      unitsCfg,
 		OOM:        oomCfg,
+		Reboot:     buildReboot(raw.Reboot),
 		Routing:    routing,
 		Load:       loadCfg,
 	}, nil

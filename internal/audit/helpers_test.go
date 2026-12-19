@@ -202,7 +202,7 @@ func (h *harness) seed(t *testing.T, cursor string, savedAgo time.Duration) {
 func (h *harness) seedAt(t *testing.T, cursor string, savedAt time.Time) {
 	t.Helper()
 
-	if err := state.Save(h.path, state.State{Cursor: cursor, SavedAt: savedAt}); err != nil {
+	if err := state.Save(h.path, &state.State{Cursor: cursor, SavedAt: savedAt}); err != nil {
 		t.Fatalf("seed state: %v", err)
 	}
 }

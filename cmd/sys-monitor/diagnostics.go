@@ -72,16 +72,24 @@ func runConfigValidateCmd(ctx context.Context, args []string, out, errOut io.Wri
 	writeFormatted(out, "  repeat window:  %s\n", formatWindow(settings.Audit.RepeatWindow))
 	writeFormatted(out, "  whitelist:      %d rule(s)\n", len(settings.Audit.Whitelist))
 	writeFormatted(out, "  oom monitoring: %s\n", formatOOM(settings.OOM))
+	writeFormatted(out, "  reboot alerts:  %s\n", formatSwitch(settings.Reboot.Enabled))
 	for _, path := range env.inodeWarnings(settings.Disk.Mounts) {
 		writeFormatted(errOut, "warning: %s does not report inode counts; inode_threshold_pct is ignored\n", path)
 	}
 	return nil
 }
 
+func formatSwitch(enabled bool) string {
+	if enabled {
+		return "on"
+	}
+	return "off"
+}
+
 func formatOOM(settings config.OOMConfig) string {
 	switch {
 	case !settings.Enabled:
-		return "off"
+		return formatSwitch(false)
 	case settings.Window <= 0:
 		return "on, every kill on its own"
 	default:

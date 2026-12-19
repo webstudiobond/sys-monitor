@@ -15,6 +15,7 @@ import (
 	"github.com/webstudiobond/sys-monitor/internal/load"
 	"github.com/webstudiobond/sys-monitor/internal/notify"
 	"github.com/webstudiobond/sys-monitor/internal/oom"
+	"github.com/webstudiobond/sys-monitor/internal/reboot"
 )
 
 const (
@@ -51,6 +52,11 @@ type kernelRun interface {
 	Run(ctx context.Context, progress func())
 }
 
+type rebootRun interface {
+	Observe()
+	Run(ctx context.Context)
+}
+
 type environment struct {
 	loadConfig     func(context.Context) (*config.Config, error)
 	validateMounts func([]string) error
@@ -58,6 +64,7 @@ type environment struct {
 	inodeWarnings  func([]config.DiskMountConfig) []string
 	newAudit       func(cmdexec.Runner, notify.Notifier, audit.Settings) auditRun
 	newKernel      func(cmdexec.Runner, notify.Notifier, kernel.Settings, oom.Settings) kernelRun
+	newReboot      func(notify.Notifier, reboot.Settings) rebootRun
 	newLoad        func(cmdexec.Runner, config.LoadConfig, []string, string) loadProbe
 	newDisk        func(config.DiskConfig, string) diskProbe
 	newUnits       func(cmdexec.Runner, config.UnitsConfig, string, string) unitProbe
@@ -80,6 +87,7 @@ func hostEnvironment(runner cmdexec.Runner) *environment {
 		inodeWarnings: load.MountsWithoutInodes,
 		newAudit:      defaultAuditMonitor,
 		newKernel:     defaultKernelMonitor,
+		newReboot:     defaultRebootMonitor,
 		newLoad:       defaultLoadMonitor,
 		newDisk:       defaultDiskMonitor,
 		newUnits:      defaultUnitMonitor,
@@ -113,6 +121,10 @@ func defaultKernelMonitor(runner cmdexec.Runner, notifier notify.Notifier, setti
 	return kernel.NewMonitor(runner, notifier, settings, oom.NewSink(notifier, sink))
 }
 
+func defaultRebootMonitor(notifier notify.Notifier, settings reboot.Settings) rebootRun {
+	return reboot.NewMonitor(notifier, settings)
+}
+
 func runDaemon(ctx context.Context, env *environment) error {
 	settings, err := env.loadConfig(ctx)
 	if err != nil {
@@ -122,6 +134,12 @@ func runDaemon(ctx context.Context, env *environment) error {
 	dispatcher := notify.NewDispatcher(buildRouting(settings.Routing), env.senders(settings)...)
 	dispatcher.EnableRetries()
 	slog.Info("sys-monitor started", "version", AppVersion, "server", settings.ServerName, "channels", dispatcher.Names())
+
+	var rebootMonitor rebootRun
+	if settings.Reboot.Enabled {
+		rebootMonitor = env.newReboot(dispatcher, reboot.Settings{ServerName: settings.ServerName, StatePath: env.statePath})
+		rebootMonitor.Observe()
+	}
 
 	var alive liveness
 	var wg sync.WaitGroup
@@ -137,6 +155,11 @@ func runDaemon(ctx context.Context, env *environment) error {
 	wg.Go(func() {
 		dispatcher.RunRetries(ctx)
 	})
+	if rebootMonitor != nil {
+		wg.Go(func() {
+			rebootMonitor.Run(ctx)
+		})
+	}
 	wg.Go(func() {
 		watchLoad(ctx, loadMonitor, dispatcher, settings.Load.Cooldown, env.housekeeping, env.now, alive.touchLoad)
 	})
@@ -204,7 +227,7 @@ func buildSenders(settings *config.Config) []notify.Sender {
 
 func buildRouting(cfg config.RoutingConfig) notify.Routing {
 	routing := notify.Routing{Default: convertRouteRule(cfg.Default)}
-	byCategory := make(map[notify.Category]*notify.Route, 6)
+	byCategory := make(map[notify.Category]*notify.Route, 7)
 	for _, item := range []struct {
 		rule     *config.RouteRule
 		category notify.Category
@@ -214,6 +237,7 @@ func buildRouting(cfg config.RoutingConfig) notify.Routing {
 		{category: notify.CategoryDisk, rule: cfg.Disk},
 		{category: notify.CategoryUnits, rule: cfg.Units},
 		{category: notify.CategoryOOM, rule: cfg.OOM},
+		{category: notify.CategoryReboot, rule: cfg.Reboot},
 		{category: notify.CategoryHealthcheck, rule: cfg.Healthcheck},
 	} {
 		if converted := convertRouteRule(item.rule); converted != nil {

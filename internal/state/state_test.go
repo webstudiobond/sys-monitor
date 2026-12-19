@@ -14,22 +14,27 @@ import (
 	"time"
 )
 
+var stoppedFixture = time.Date(2026, time.March, 4, 5, 5, 0, 0, time.UTC)
+
 var savedFixture = State{
 	Cursor:       "s=5f1a;i=4c2;b=9d3;m=1a2;t=5e7;x=3c4",
 	KernelCursor: "s=2b7c;i=9e1;b=4d6",
+	BootID:       "11111111-2222-4333-8444-555555555555",
 	SavedAt:      time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC),
+	StoppedAt:    &stoppedFixture,
 	FailedUnits:  map[string]string{"bro-full.service": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
 }
 
-func isZeroState(current State) bool {
-	return current.Cursor == "" && current.KernelCursor == "" && current.SavedAt.IsZero() && len(current.FailedUnits) == 0
+func isZeroState(current *State) bool {
+	return current.Cursor == "" && current.KernelCursor == "" && current.BootID == "" && current.StoppedAt == nil &&
+		current.SavedAt.IsZero() && len(current.FailedUnits) == 0
 }
 
 func TestLoadYieldsFreshStateWithoutFile(t *testing.T) {
 	t.Parallel()
 
 	current, err := Load(filepath.Join(t.TempDir(), "state.json"))
-	if err != nil || !isZeroState(current) {
+	if err != nil || !isZeroState(&current) {
 		t.Fatalf("expected a fresh state, got %+v, %v", current, err)
 	}
 }
@@ -38,14 +43,46 @@ func TestSaveThenLoadRoundTrip(t *testing.T) {
 	t.Parallel()
 
 	path := filepath.Join(t.TempDir(), "state.json")
-	if err := Save(path, savedFixture); err != nil {
+	if err := Save(path, &savedFixture); err != nil {
 		t.Fatalf("save state: %v", err)
 	}
 
 	current, err := Load(path)
 	if err != nil || !current.SavedAt.Equal(savedFixture.SavedAt) || current.Cursor != savedFixture.Cursor ||
-		current.KernelCursor != savedFixture.KernelCursor || !maps.Equal(current.FailedUnits, savedFixture.FailedUnits) {
+		current.KernelCursor != savedFixture.KernelCursor || current.BootID != savedFixture.BootID ||
+		current.StoppedAt == nil || !current.StoppedAt.Equal(*savedFixture.StoppedAt) || !maps.Equal(current.FailedUnits, savedFixture.FailedUnits) {
 		t.Fatalf("expected %+v, got %+v, %v", savedFixture, current, err)
+	}
+}
+
+func TestLoadAcceptsStateWithoutBootRecords(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(path, []byte(`{"saved_at":"2026-03-04T05:06:07Z","cursor":"s=1"}`), fileMode); err != nil {
+		t.Fatalf("write state: %v", err)
+	}
+
+	current, err := Load(path)
+	if err != nil || current.BootID != "" || current.StoppedAt != nil || current.Cursor != "s=1" {
+		t.Fatalf("expected a state without boot records, got %+v, %v", current, err)
+	}
+}
+
+func TestSaveOmitsUnsetBootRecords(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := Save(path, &State{Cursor: "s=2"}); err != nil {
+		t.Fatalf("save state: %v", err)
+	}
+
+	data, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		t.Fatalf("read state: %v", err)
+	}
+	if text := string(data); strings.Contains(text, "boot_id") || strings.Contains(text, "stopped_at") {
+		t.Fatalf("expected unset boot records to stay out of the state, got %s", text)
 	}
 }
 
@@ -54,7 +91,7 @@ func TestSaveReplacesPreviousState(t *testing.T) {
 
 	path := filepath.Join(t.TempDir(), "state.json")
 	for _, cursor := range []string{"first", "second-position"} {
-		if err := Save(path, State{Cursor: cursor}); err != nil {
+		if err := Save(path, &State{Cursor: cursor}); err != nil {
 			t.Fatalf("save state: %v", err)
 		}
 	}
@@ -69,7 +106,7 @@ func TestSaveKeepsStateOwnerOnly(t *testing.T) {
 	t.Parallel()
 
 	path := filepath.Join(t.TempDir(), "state.json")
-	if err := Save(path, savedFixture); err != nil {
+	if err := Save(path, &savedFixture); err != nil {
 		t.Fatalf("save state: %v", err)
 	}
 
@@ -86,7 +123,7 @@ func TestSaveFailsWithoutDirectory(t *testing.T) {
 	t.Parallel()
 
 	path := filepath.Join(t.TempDir(), "absent", "state.json")
-	if err := Save(path, savedFixture); err == nil {
+	if err := Save(path, &savedFixture); err == nil {
 		t.Fatal("expected the missing state directory to surface")
 	}
 }
@@ -95,7 +132,7 @@ func TestSaveRejectsUnrepresentableTime(t *testing.T) {
 	t.Parallel()
 
 	unrepresentable := State{SavedAt: time.Date(10000, time.January, 1, 0, 0, 0, 0, time.UTC)}
-	if err := Save(filepath.Join(t.TempDir(), "state.json"), unrepresentable); err == nil {
+	if err := Save(filepath.Join(t.TempDir(), "state.json"), &unrepresentable); err == nil {
 		t.Fatal("expected a year outside the JSON range to surface")
 	}
 }
@@ -131,7 +168,7 @@ func TestLoadYieldsFreshStateWithoutDirectory(t *testing.T) {
 	t.Parallel()
 
 	current, err := Load(filepath.Join(t.TempDir(), "absent", "state.json"))
-	if err != nil || !isZeroState(current) {
+	if err != nil || !isZeroState(&current) {
 		t.Fatalf("expected a fresh state without directory, got %+v, %v", current, err)
 	}
 }
@@ -183,7 +220,7 @@ func TestLoadAcceptsRelativePath(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
 
-	if err := Save("state.json", savedFixture); err != nil {
+	if err := Save("state.json", &savedFixture); err != nil {
 		t.Fatalf("save state: %v", err)
 	}
 	current, err := Load("state.json")
@@ -197,10 +234,13 @@ func TestUpdatePreservesUntouchedFields(t *testing.T) {
 
 	path := filepath.Join(t.TempDir(), "state.json")
 	savedAt := time.Date(2026, time.April, 2, 10, 0, 0, 0, time.UTC)
+	stoppedAt := savedAt.Add(-time.Minute)
 
 	if err := Update(path, func(current *State) {
 		current.Cursor = "cursor-initial"
 		current.SavedAt = savedAt
+		current.BootID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+		current.StoppedAt = &stoppedAt
 	}); err != nil {
 		t.Fatalf("update cursor: %v", err)
 	}
@@ -227,6 +267,9 @@ func TestUpdatePreservesUntouchedFields(t *testing.T) {
 	}
 	if current.FailedUnits["docker.service"] != "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" {
 		t.Fatalf("expected FailedUnits to be preserved, got %+v", current.FailedUnits)
+	}
+	if current.BootID != "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" || current.StoppedAt == nil || !current.StoppedAt.Equal(stoppedAt) {
+		t.Fatalf("expected the boot records to be preserved, got %+v", current)
 	}
 }
 
