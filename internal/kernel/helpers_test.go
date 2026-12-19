@@ -33,7 +33,7 @@ const (
 	sincePrefix   = "--since=@"
 	savedCursor   = "k=saved;i=7"
 	sshCursor     = "s=ssh;i=1"
-	monitorLabel  = "OOM"
+	kernelAlert   = "⚠ Kernel Monitor: srv"
 	persistError  = "kernel state cannot be saved"
 	unreadableLog = "kernel state is unreadable"
 )
@@ -276,8 +276,7 @@ func newHarness(t *testing.T, sender *fakeSender, sinks ...Sink) *harness {
 		current.sink = newSink()
 		sinks = []Sink{current.sink}
 	}
-	current.monitor = NewMonitor(current.journal, sender,
-		Settings{ServerName: serverName, StatePath: path, Monitor: monitorLabel, Category: notify.CategoryOOM}, sinks...)
+	current.monitor = NewMonitor(current.journal, sender, Settings{ServerName: serverName, StatePath: path}, sinks...)
 	current.monitor.tick = 5 * time.Millisecond
 	current.monitor.heartbeat = 30 * time.Millisecond
 	current.monitor.grace = 500 * time.Millisecond

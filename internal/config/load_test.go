@@ -168,11 +168,20 @@ func TestLoadFileShippedExampleStaysValid(t *testing.T) {
 		t.Fatalf("expected a disabled repeat window, got %+v", cfg.Audit)
 	}
 	assertExampleWhitelist(t, cfg.Audit.Whitelist)
+	assertExampleMonitors(t, cfg)
+}
+
+func assertExampleMonitors(t *testing.T, cfg *Config) {
+	t.Helper()
+
 	if !cfg.OOM.Enabled || cfg.OOM.Window != 15*time.Minute {
 		t.Fatalf("unexpected example OOM settings: %+v", cfg.OOM)
 	}
 	if !cfg.Reboot.Enabled {
 		t.Fatalf("unexpected example reboot settings: %+v", cfg.Reboot)
+	}
+	if !cfg.Storage.Enabled || cfg.Storage.Burst != 30*time.Second || cfg.Storage.Cooldown != time.Hour {
+		t.Fatalf("unexpected example storage settings: %+v", cfg.Storage)
 	}
 }
 
@@ -190,6 +199,7 @@ func assertExampleRouting(t *testing.T, routing RoutingConfig) {
 		{name: "units", rule: routing.Units},
 		{name: "oom", rule: routing.OOM},
 		{name: "reboot", rule: routing.Reboot},
+		{name: "storage", rule: routing.Storage},
 		{name: "healthcheck", rule: routing.Healthcheck},
 	}
 	for _, tc := range rules {

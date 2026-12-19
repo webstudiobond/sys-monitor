@@ -29,7 +29,7 @@ func TestRunAlertsOnceWhenTheStreamKeepsFailing(t *testing.T) {
 	h.start(t, episodes...)
 
 	alert := h.await(t)
-	if alert.Category != notify.CategoryOOM || alert.Title != "⚠ OOM Monitor: srv" ||
+	if alert.Category != notify.CategoryHealthcheck || alert.Title != kernelAlert ||
 		!strings.Contains(alert.Body, "failed 5 times in a row") || !strings.Contains(alert.Body, "Last error: journal is sealed") {
 		t.Fatalf("unexpected stream alert %+v", alert)
 	}

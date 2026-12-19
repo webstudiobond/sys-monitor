@@ -16,14 +16,12 @@ import (
 	"github.com/webstudiobond/sys-monitor/internal/notify"
 	"github.com/webstudiobond/sys-monitor/internal/oom"
 	"github.com/webstudiobond/sys-monitor/internal/reboot"
+	"github.com/webstudiobond/sys-monitor/internal/storage"
 )
 
 const (
 	housekeepingInterval = 10 * time.Second
 	progressStaleAfter   = 90 * time.Second
-	maxLoadCooldown      = 15 * time.Minute
-	maxLoadCooldownShift = 4
-	oomMonitor           = "OOM"
 )
 
 type loadProbe interface {
@@ -57,13 +55,22 @@ type rebootRun interface {
 	Run(ctx context.Context)
 }
 
+type kernelConsumers struct {
+	Storage *storage.Settings
+	OOM     *oom.Settings
+}
+
+func (c kernelConsumers) enabled() bool {
+	return c.OOM != nil || c.Storage != nil
+}
+
 type environment struct {
 	loadConfig     func(context.Context) (*config.Config, error)
 	validateMounts func([]string) error
 	validateUnits  func(context.Context, []string) error
 	inodeWarnings  func([]config.DiskMountConfig) []string
 	newAudit       func(cmdexec.Runner, notify.Notifier, audit.Settings) auditRun
-	newKernel      func(cmdexec.Runner, notify.Notifier, kernel.Settings, oom.Settings) kernelRun
+	newKernel      func(cmdexec.Runner, notify.Notifier, kernel.Settings, kernelConsumers) kernelRun
 	newReboot      func(notify.Notifier, reboot.Settings) rebootRun
 	newLoad        func(cmdexec.Runner, config.LoadConfig, []string, string) loadProbe
 	newDisk        func(config.DiskConfig, string) diskProbe
@@ -117,8 +124,30 @@ func defaultAuditMonitor(runner cmdexec.Runner, notifier notify.Notifier, settin
 	return audit.NewMonitor(runner, notifier, settings)
 }
 
-func defaultKernelMonitor(runner cmdexec.Runner, notifier notify.Notifier, settings kernel.Settings, sink oom.Settings) kernelRun {
-	return kernel.NewMonitor(runner, notifier, settings, oom.NewSink(notifier, sink))
+func defaultKernelMonitor(runner cmdexec.Runner, notifier notify.Notifier, settings kernel.Settings, consumers kernelConsumers) kernelRun {
+	var sinks []kernel.Sink
+	if consumers.OOM != nil {
+		sinks = append(sinks, oom.NewSink(notifier, *consumers.OOM))
+	}
+	if consumers.Storage != nil {
+		sinks = append(sinks, storage.NewSink(notifier, *consumers.Storage))
+	}
+	return kernel.NewMonitor(runner, notifier, settings, sinks...)
+}
+
+func kernelConsumersFor(settings *config.Config) kernelConsumers {
+	var consumers kernelConsumers
+	if settings.OOM.Enabled {
+		consumers.OOM = &oom.Settings{ServerName: settings.ServerName, Window: settings.OOM.Window}
+	}
+	if settings.Storage.Enabled {
+		consumers.Storage = &storage.Settings{
+			ServerName: settings.ServerName,
+			Burst:      settings.Storage.Burst,
+			Cooldown:   settings.Storage.Cooldown,
+		}
+	}
+	return consumers
 }
 
 func defaultRebootMonitor(notifier notify.Notifier, settings reboot.Settings) rebootRun {
@@ -176,13 +205,11 @@ func runDaemon(ctx context.Context, env *environment) error {
 	wg.Go(func() {
 		auditMonitor.Run(ctx, alive.touchAudit)
 	})
-	if settings.OOM.Enabled {
+	if consumers := kernelConsumersFor(settings); consumers.enabled() {
 		kernelMonitor := env.newKernel(env.runner, dispatcher, kernel.Settings{
 			ServerName: settings.ServerName,
 			StatePath:  env.statePath,
-			Monitor:    oomMonitor,
-			Category:   notify.CategoryOOM,
-		}, oom.Settings{ServerName: settings.ServerName, Window: settings.OOM.Window})
+		}, consumers)
 		alive.requireKernel()
 		wg.Go(func() {
 			kernelMonitor.Run(ctx, alive.touchKernel)
@@ -206,157 +233,6 @@ func runDaemon(ctx context.Context, env *environment) error {
 		slog.Warn("systemd could not be notified about the shutdown", "error", err)
 	}
 	return nil
-}
-
-func buildSenders(settings *config.Config) []notify.Sender {
-	client := notify.NewHTTPClient()
-	senders := make([]notify.Sender, 0, len(settings.Channels))
-	for i := range settings.Channels {
-		ch := &settings.Channels[i]
-		switch ch.Type {
-		case config.ChannelTypeTelegram:
-			senders = append(senders, notify.NewTelegram(client, ch.Name, ch.Telegram.BotToken, ch.Telegram.ChatID))
-		case config.ChannelTypeMatrix:
-			senders = append(senders, notify.NewMatrix(client, ch.Name, ch.Matrix.URL, ch.Matrix.RoomID, ch.Matrix.AccessToken))
-		case config.ChannelTypeNtfy:
-			senders = append(senders, notify.NewNtfy(client, ch.Name, ch.Ntfy.URL, ch.Ntfy.Topic, ch.Ntfy.Token))
-		}
-	}
-	return senders
-}
-
-func buildRouting(cfg config.RoutingConfig) notify.Routing {
-	routing := notify.Routing{Default: convertRouteRule(cfg.Default)}
-	byCategory := make(map[notify.Category]*notify.Route, 7)
-	for _, item := range []struct {
-		rule     *config.RouteRule
-		category notify.Category
-	}{
-		{category: notify.CategoryAudit, rule: cfg.Audit},
-		{category: notify.CategoryLoad, rule: cfg.Load},
-		{category: notify.CategoryDisk, rule: cfg.Disk},
-		{category: notify.CategoryUnits, rule: cfg.Units},
-		{category: notify.CategoryOOM, rule: cfg.OOM},
-		{category: notify.CategoryReboot, rule: cfg.Reboot},
-		{category: notify.CategoryHealthcheck, rule: cfg.Healthcheck},
-	} {
-		if converted := convertRouteRule(item.rule); converted != nil {
-			byCategory[item.category] = converted
-		}
-	}
-	if len(byCategory) > 0 {
-		routing.ByCategory = byCategory
-	}
-	return routing
-}
-
-func convertRouteRule(rule *config.RouteRule) *notify.Route {
-	if rule == nil {
-		return nil
-	}
-	out := &notify.Route{
-		Channels: rule.Channels,
-		Fallback: rule.Fallback,
-	}
-	if rule.Escalate != nil {
-		out.Escalate = &notify.Escalation{
-			Channels: rule.Escalate.Channels,
-			Window:   rule.Escalate.Window,
-			After:    rule.Escalate.After,
-		}
-	}
-	return out
-}
-
-type loadAlertGate struct {
-	lastAlert time.Time
-	base      time.Duration
-	streak    int
-}
-
-func (g *loadAlertGate) allow(now time.Time) bool {
-	if g.base <= 0 || g.lastAlert.IsZero() {
-		return true
-	}
-	elapsed := now.Sub(g.lastAlert)
-	return elapsed < 0 || elapsed >= g.delay()
-}
-
-func (g *loadAlertGate) delay() time.Duration {
-	if g.base <= 0 {
-		return 0
-	}
-	ceiling := max(g.base, maxLoadCooldown)
-	delay := g.base
-	for range min(max(g.streak-1, 0), maxLoadCooldownShift) {
-		if delay > ceiling/2 {
-			return ceiling
-		}
-		delay *= 2
-	}
-	return min(delay, ceiling)
-}
-
-func (g *loadAlertGate) recordSent(now time.Time) {
-	if g.base <= 0 {
-		return
-	}
-	g.lastAlert = now
-	g.streak++
-}
-
-func (g *loadAlertGate) recordHealthy() {
-	g.streak = 0
-}
-
-func watchLoad(ctx context.Context, monitor loadProbe, dispatcher *notify.Dispatcher, cooldown, housekeeping time.Duration, now func() time.Time, progress func()) {
-	ticker := time.NewTicker(monitor.Interval())
-	defer ticker.Stop()
-	alive := time.NewTicker(housekeeping)
-	defer alive.Stop()
-
-	gate := loadAlertGate{base: cooldown}
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-alive.C:
-			progress()
-		case <-ticker.C:
-			checkLoad(ctx, monitor, dispatcher, &gate, now)
-			progress()
-		}
-	}
-}
-
-func checkLoad(ctx context.Context, monitor loadProbe, dispatcher *notify.Dispatcher, gate *loadAlertGate, now func() time.Time) {
-	overloaded, err := monitor.Overloaded()
-	if err != nil {
-		slog.Error("load check failed", "error", err)
-		return
-	}
-	if !overloaded {
-		gate.recordHealthy()
-		return
-	}
-
-	currentTime := now()
-	if !gate.allow(currentTime) {
-		slog.Debug("high load alert suppressed by cooldown", "delay", gate.delay())
-		return
-	}
-
-	slog.Warn("high load detected, building the report")
-	message, err := monitor.Report(ctx)
-	if err != nil {
-		slog.Error("high load report failed", "error", err)
-		return
-	}
-	if err := dispatcher.Send(ctx, *message); err != nil {
-		slog.Error("high load notification failed", "error", err)
-		return
-	}
-	gate.recordSent(now())
 }
 
 func mountPaths(disk config.DiskConfig) []string {

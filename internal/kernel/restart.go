@@ -34,7 +34,7 @@ func (m *Monitor) restart(ctx context.Context, supervisor *journal.Supervisor, r
 }
 
 func (m *Monitor) selfAlert(ctx context.Context, failures int, cause error) {
-	if err := m.sender.Send(ctx, streamMessage(m.category, m.label, m.server, failures, cause, m.clock())); err != nil {
+	if err := m.sender.Send(ctx, streamMessage(m.server, failures, cause, m.clock())); err != nil {
 		m.logger.Error("kernel journal stream alert cannot be delivered", "error", err)
 	}
 }

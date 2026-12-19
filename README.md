@@ -1,6 +1,6 @@
 # sys-monitor
 
-Single-binary monitor for Debian-based systems running systemd. Reports accepted SSH logins, high load, low disk space and inodes, failed units, OOM kills, and host reboots to Telegram, Matrix, and ntfy.
+Single-binary monitor for Debian-based systems running systemd. Reports accepted SSH logins, high load, low disk space and inodes, failed units, OOM kills, storage and filesystem errors, and host reboots to Telegram, Matrix, and ntfy.
 
 Opens no ports. Executes two binaries, `journalctl` and `systemctl`, by absolute path.
 
@@ -14,6 +14,7 @@ Opens no ports. Executes two binaries, `journalctl` and `systemctl`, by absolute
 | `units` | A watched unit enters `failed`; once per failed invocation, with the last 10 journal lines |
 | `oom` | The kernel out-of-memory killer kills a process. The first kill after a quiet period is reported in detail; kills that follow within `oom.window` are condensed into one summary |
 | `reboot` | The host booted again. Every change of the kernel boot ID is reported once, with the boot time, uptime, and the last heartbeat of the previous boot |
+| `storage` | The kernel logs a storage or filesystem error: block I/O errors, ext4 errors and remounts to read-only, journal (JBD2) failures, or a critical device-mapper error. Errors are counted per device and error class and reported in bursts |
 | `healthcheck` | The daemon heartbeat is over 5 minutes old or its state is unreadable; checked hourly by timer |
 
 The `load` alert carries a one-second sample: CPU, memory, swap, disk and network throughput, filesystem usage, PSI, and the top five processes. Repeated `load` alerts back off from `cooldown` to 15 minutes.
@@ -22,7 +23,9 @@ The `oom` alert names the victim, its memory, the memory cgroup, and the process
 
 The `reboot` alert knows a clean shutdown only from the daemon's own stop: systemd stops the daemon before a reboot or power-off, while a crash, kernel panic, or hypervisor reset leaves no stop behind. The title is `Reboot` after a clean stop and `Unexpected Reboot` without one. The first start records the boot ID without an alert. A report that cannot be delivered is retried after every daemon start; if the host boots again before it is delivered, only the latest boot is reported.
 
-After a restart, logins accepted during downtime are replayed from the saved journal cursor, condensed into a single summary if more than 20 occurred or downtime exceeded 10 minutes. OOM kills from the downtime are replayed the same way from the saved kernel journal cursor: the first in detail, the rest as one summary. The first start follows the live kernel journal and reports nothing from before it.
+The `storage` alert covers block I/O errors, ext4 errors, journal (JBD2) failures, and critical device-mapper errors such as an invalidated snapshot or a failing thin pool. A device managed by device-mapper is reported with the logical volume name it had when the error happened, so a snapshot that was removed or replaced later keeps its own. Routine kernel messages stay unnoticed: mounting or unmounting a read-only LVM snapshot, fsck advisories, and container storage warnings. The first error opens a `storage.burst` window, and everything that arrives until it closes is reported together under the title `Storage Error`. While errors keep coming, a device is summarised under the title `Storage Errors` once its `storage.cooldown` expires, and the cooldown doubles after every summary up to 24 hours. Once a device stays quiet for `storage.cooldown`, its episode ends with a closing summary.
+
+After a restart, logins accepted during downtime are replayed from the saved journal cursor, condensed into a single summary if more than 20 occurred or downtime exceeded 10 minutes. OOM kills from the downtime are replayed the same way from the saved kernel journal cursor: the first in detail, the rest as one summary. Storage errors from the downtime are replayed into one report that quotes the downtime. The first start follows the live kernel journal and reports nothing from before it.
 
 ## Security
 
@@ -30,8 +33,8 @@ After a restart, logins accepted during downtime are replayed from the saved jou
 - Runs as the unprivileged `sys-monitor` user; journal access comes from the `systemd-journal` group. The unit drops all capabilities and sets `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateDevices`, `MemoryDenyWriteExecute`, `RestrictNamespaces`, `IPAddressDeny=link-local multicast`, `UMask=0077`, and a syscall allowlist of `@system-service` minus `@privileged` and `@resources`. The healthcheck unit additionally drops `systemd-journal` and sets `ProtectProc=invisible` and `ProcSubset=pid`.
 - The daemon receives its config via `LoadCredential=` and never accesses `/etc/sys-monitor` directly. Every load reads through `os.Root` with `O_NOFOLLOW`, verifies `root:root` ownership, mode `0400` (`0440` via `LoadCredential=`), and `dev`/`ino` stability against TOCTOU, and caps the file at 64 KiB. Unknown JSON keys are rejected.
 - Channel endpoints require HTTPS with TLS 1.3 and refuse redirects. Plain HTTP is allowed for loopback only, or anywhere with `allow_insecure_http`.
-- Tokens are redacted from errors before they reach the log. Message bodies are HTML-escaped for Telegram and Matrix. Non-printable bytes in process names, kernel messages, and journal excerpts are escaped; excerpts are capped at 10 lines and 1.5 KB.
-- The systemd watchdog is pinged only while the load, SSH, and kernel journal monitors are progressing; the kernel journal monitor is required while OOM monitoring is on, so systemd restarts a stalled daemon.
+- Tokens are redacted from errors before they reach the log. Message bodies are HTML-escaped for Telegram and Matrix. Non-printable bytes in process names, kernel messages, and journal excerpts are escaped; excerpts are capped at 10 lines and 1.5 KB. Kernel messages quoted in `storage` alerts are escaped and cut to 240 bytes, and a device name is read from `/sys/block` only for `dm-<number>` devices.
+- The systemd watchdog is pinged only while the load, SSH, and kernel journal monitors are progressing; the kernel journal monitor is required while OOM or storage monitoring is on, so systemd restarts a stalled daemon.
 - State (journal cursors, heartbeat, reported failures, boot ID) is capped at 64 KiB, written atomically, and survives restarts.
 
 ## Install
@@ -69,6 +72,9 @@ The package installs no config. Create `/etc/sys-monitor/config.json` for your h
 | `oom.enabled` | `true` | Reports processes killed by the kernel out-of-memory killer. |
 | `oom.window` | `15m` | Period in which kills that follow a reported one are condensed into one summary. Doubles after each busy window, up to 1 hour. `1m`–`1h`; `0s` reports every kill on its own. |
 | `reboot.enabled` | `true` | Reports every new boot of the host. |
+| `storage.enabled` | `true` | Reports storage and filesystem errors that the kernel logs. |
+| `storage.burst` | `30s` | Period in which errors that follow the first one are collected into one report. `1s`–`5m`; `0s` reports the first error at once. |
+| `storage.cooldown` | `1h` | Minimum interval between the summaries of one device and error class. Doubles after each summary, up to 24 hours. Also how long a device must stay quiet for its episode to end. `1m`–`24h`. |
 
 Each `user` may appear in one whitelist rule only: list every network and key of that account in that rule. Rules without `user` may repeat. Every list takes 1–16 values, and the whole whitelist takes up to 512 `ip` and `fingerprint` values. A `/0` prefix is rejected because it would whitelist every address. A rule that sets both lists accepts any of its keys from any of its networks.
 
@@ -101,7 +107,7 @@ Routing:
 
 | Key | Description |
 | --- | --- |
-| `routing.<category>` | Delivery rule for one category: `audit`, `load`, `disk`, `units`, `oom`, `reboot`, `healthcheck`, or `default`. |
+| `routing.<category>` | Delivery rule for one category: `audit`, `load`, `disk`, `units`, `oom`, `storage`, `reboot`, `healthcheck`, or `default`. |
 | `routing.<category>.channels` | Primary destinations. Required, at least one. |
 | `routing.<category>.fallback` | Destinations tried only when every primary channel fails. Optional. |
 | `routing.<category>.escalate.after` | Number of alerts within `window` that triggers escalation. At least 2. |
@@ -110,7 +116,7 @@ Routing:
 
 A category without a rule follows `default`; without a `routing` block every channel receives every alert. `healthcheck` and `reboot` do not support `escalate`. `fallback` and `escalate.channels` must not overlap with `channels` or with each other.
 
-Partial delivery failures are retried per channel with backoff from 5 seconds to 5 minutes. `audit`, `oom`, and `reboot` alerts are retried until delivered.
+Partial delivery failures are retried per channel with backoff from 5 seconds to 5 minutes. `audit`, `oom`, `storage`, and `reboot` alerts are retried until delivered; while the channels are down, `storage` keeps its first undelivered report and the latest 63.
 
 Create and fill in the file:
 

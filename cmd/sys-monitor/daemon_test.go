@@ -2,9 +2,9 @@ package main
 
 import (
 	"context"
-	"errors"
 	"io"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -18,59 +18,8 @@ import (
 	"github.com/webstudiobond/sys-monitor/internal/oom"
 	"github.com/webstudiobond/sys-monitor/internal/reboot"
 	"github.com/webstudiobond/sys-monitor/internal/state"
+	"github.com/webstudiobond/sys-monitor/internal/storage"
 )
-
-func senderNames(senders []notify.Sender) []string {
-	names := make([]string, 0, len(senders))
-	for _, sender := range senders {
-		names = append(names, sender.Name())
-	}
-	return names
-}
-
-func TestBuildSendersFollowsConfiguredChannels(t *testing.T) {
-	t.Parallel()
-
-	all := &config.Config{
-		Channels: []config.ChannelConfig{
-			{Name: "mx-ops-1", Type: config.ChannelTypeMatrix, Matrix: config.MatrixConfig{URL: "https://matrix-1.example.com", RoomID: "!room:example.com", AccessToken: "syt_x"}},
-			{Name: "ntfy-load-1", Type: config.ChannelTypeNtfy, Ntfy: config.NtfyConfig{URL: "https://ntfy-1.example.org", Topic: "load_alerts"}},
-			{Name: "ntfy-ssh-1", Type: config.ChannelTypeNtfy, Ntfy: config.NtfyConfig{URL: "https://ntfy-2.example.org", Topic: "ssh_alerts"}},
-			{Name: "tg-fb-1", Type: config.ChannelTypeTelegram, Telegram: config.TelegramConfig{BotToken: lowEntropyToken, ChatID: "-1001"}},
-		},
-	}
-	if got := senderNames(buildSenders(all)); !slices.Equal(got, []string{"mx-ops-1", "ntfy-load-1", "ntfy-ssh-1", "tg-fb-1"}) {
-		t.Fatalf("expected every configured channel in order, got %q", got)
-	}
-	if got := buildSenders(&config.Config{}); len(got) != 0 {
-		t.Fatalf("expected no sender without channels, got %q", senderNames(got))
-	}
-}
-
-func TestBuildRoutingConvertsRules(t *testing.T) {
-	t.Parallel()
-
-	cfg := config.RoutingConfig{
-		Default: &config.RouteRule{
-			Channels: []string{"ntfy-load"},
-			Escalate: &config.EscalationRule{After: 2, Window: 15 * time.Minute, Channels: []string{"mx-ops"}},
-			Fallback: []string{"tg-fallback"},
-		},
-		Audit:       &config.RouteRule{Channels: []string{"ntfy-ssh"}},
-		Disk:        &config.RouteRule{Channels: []string{"ntfy-disk"}},
-		OOM:         &config.RouteRule{Channels: []string{"ntfy-oom"}},
-		Reboot:      &config.RouteRule{Channels: []string{"ntfy-reboot"}},
-		Healthcheck: &config.RouteRule{Channels: []string{"tg-backup"}},
-	}
-	got := buildRouting(cfg)
-	if got.Default == nil || got.Default.Escalate == nil || got.Default.Escalate.After != 2 || !slices.Equal(got.Default.Fallback, []string{"tg-fallback"}) {
-		t.Fatalf("unexpected default route: %+v", got.Default)
-	}
-	if got.ByCategory[notify.CategoryAudit] == nil || got.ByCategory[notify.CategoryDisk] == nil || got.ByCategory[notify.CategoryHealthcheck] == nil ||
-		got.ByCategory[notify.CategoryLoad] != nil || got.ByCategory[notify.CategoryOOM] == nil || got.ByCategory[notify.CategoryReboot] == nil {
-		t.Fatalf("unexpected category routes: %+v", got.ByCategory)
-	}
-}
 
 func TestDefaultMonitorsReadTheHost(t *testing.T) {
 	t.Parallel()
@@ -78,7 +27,7 @@ func TestDefaultMonitorsReadTheHost(t *testing.T) {
 	loadMonitor := defaultLoadMonitor(nil, config.LoadConfig{}, []string{"/"}, "")
 	diskMonitor := defaultDiskMonitor(config.DiskConfig{CheckInterval: 5 * time.Minute}, "")
 	auditMonitor := defaultAuditMonitor(nil, nil, audit.Settings{})
-	kernelMonitor := defaultKernelMonitor(nil, nil, kernel.Settings{}, oom.Settings{})
+	kernelMonitor := defaultKernelMonitor(nil, nil, kernel.Settings{}, kernelConsumersFor(testConfig()))
 	rebootMonitor := defaultRebootMonitor(nil, reboot.Settings{})
 	if _, ok := loadMonitor.(*load.Monitor); !ok {
 		t.Fatalf("expected the host load monitor, got %T", loadMonitor)
@@ -107,6 +56,26 @@ func TestDefaultMonitorsReadTheHost(t *testing.T) {
 	}
 }
 
+func TestKernelConsumersForFollowsTheSwitches(t *testing.T) {
+	t.Parallel()
+
+	settings := testConfig()
+	want := kernelConsumers{
+		OOM:     &oom.Settings{ServerName: testServerName, Window: 15 * time.Minute},
+		Storage: &storage.Settings{ServerName: testServerName, Burst: 30 * time.Second, Cooldown: time.Hour},
+	}
+	got := kernelConsumersFor(settings)
+	if got.OOM == nil || got.Storage == nil || *got.OOM != *want.OOM || *got.Storage != *want.Storage || !got.enabled() {
+		t.Fatalf("expected every enabled monitor to consume the kernel journal: %+v", got)
+	}
+
+	settings.OOM = config.OOMConfig{}
+	settings.Storage = config.StorageConfig{}
+	if got := kernelConsumersFor(settings); got.enabled() {
+		t.Fatalf("expected no consumer while both monitors are off, got %+v", got)
+	}
+}
+
 func TestKernelMonitorReportsOOMKillsThroughTheRealPipeline(t *testing.T) {
 	t.Parallel()
 
@@ -121,9 +90,7 @@ func TestKernelMonitorReportsOOMKillsThroughTheRealPipeline(t *testing.T) {
 	monitor := defaultKernelMonitor(runner, notify.NewDispatcher(notify.Routing{}, sender), kernel.Settings{
 		ServerName: testServerName,
 		StatePath:  path,
-		Monitor:    oomMonitor,
-		Category:   notify.CategoryOOM,
-	}, oom.Settings{ServerName: testServerName, Window: 15 * time.Minute})
+	}, kernelConsumers{OOM: &oom.Settings{ServerName: testServerName, Window: 15 * time.Minute}})
 
 	stop := startLoop(t, "kernel monitor", func(ctx context.Context) {
 		monitor.Run(ctx, func() {})
@@ -149,168 +116,44 @@ func TestKernelMonitorReportsOOMKillsThroughTheRealPipeline(t *testing.T) {
 	t.Fatal("expected the reported kill to advance the persisted kernel cursor")
 }
 
-func TestWatchLoadReportsOverloadedHost(t *testing.T) {
+func TestKernelMonitorFeedsEveryConsumerFromOneJournal(t *testing.T) {
 	t.Parallel()
 
-	probe := &fakeLoadProbe{interval: 5 * time.Millisecond, overloaded: true, server: testServerName}
+	at := time.Now().Add(time.Hour)
+	path := filepath.Join(t.TempDir(), "state.json")
+	runner := &streamRunner{lines: []string{
+		journalJSON(t, "s=k;i=1", at, "I/O error, dev sdz, sector 2048 op 0x0:(read) flags 0x0 phys_seg 1 prio class 0"),
+		journalJSON(t, "s=k;i=2", at, "cache-node invoked oom-killer: gfp_mask=0xcc0(GFP_KERNEL), order=0, oom_score_adj=0"),
+		journalJSON(t, "s=k;i=3", at, "oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=/,mems_allowed=0,oom_memcg=/system.slice/app-aaaa.scope,task_memcg=/system.slice/app-aaaa.scope/init.scope,task=worker,pid=501,uid=1000"),
+		journalJSON(t, "s=k;i=4", at, "Memory cgroup out of memory: Killed process 501 (worker) total-vm:2202009kB, anon-rss:492032kB, file-rss:4884kB, shmem-rss:0kB, UID:1000 pgtables:192kB oom_score_adj:200"),
+	}}
 	sender := newRecordingSender()
-	startLoadLoop(t, probe, sender, time.Hour, func() {})
-
-	if message := sender.await(t); message.Title != "💥 High Load: "+testServerName || probe.reports.Load() != 1 {
-		t.Fatalf("expected one high load report, got %q and %d reports", message.Title, probe.reports.Load())
-	}
-}
-
-func TestWatchLoadSuppressesRepeatedAlertsDuringCooldown(t *testing.T) {
-	t.Parallel()
-
-	probe := &fakeLoadProbe{interval: 5 * time.Millisecond, overloaded: true, server: testServerName}
-	sender := newRecordingSender()
-	startLoadLoop(t, probe, sender, time.Hour, func() {})
-
-	sender.await(t)
-	sender.expectSilence(t)
-	if probe.checks.Load() < 3 || probe.reports.Load() != 1 {
-		t.Fatalf("expected repeated checks without repeated reports during cooldown, got %d checks and %d reports", probe.checks.Load(), probe.reports.Load())
-	}
-}
-
-func TestLoadAlertGateBackoffAndFlapping(t *testing.T) {
-	t.Parallel()
-
-	now := time.Date(2026, time.March, 4, 5, 0, 0, 0, time.UTC)
-	gate := loadAlertGate{base: time.Minute}
-	if !gate.allow(now) {
-		t.Fatal("expected the first overload alert to be allowed immediately")
-	}
-
-	wantDelays := []time.Duration{
-		time.Minute,
-		2 * time.Minute,
-		4 * time.Minute,
-		8 * time.Minute,
-		maxLoadCooldown,
-		maxLoadCooldown,
-	}
-	for index, want := range wantDelays {
-		gate.recordSent(now)
-		if got := gate.delay(); got != want {
-			t.Fatalf("step %d: expected delay %s, got %s", index, want, got)
-		}
-		if gate.allow(now.Add(want - time.Second)) {
-			t.Fatalf("step %d: expected alert before %s to be suppressed", index, want)
-		}
-		if !gate.allow(now.Add(want)) {
-			t.Fatalf("step %d: expected alert at %s to be allowed", index, want)
-		}
-		now = now.Add(want)
-	}
-
-	if !gate.allow(gate.lastAlert.Add(-time.Second)) {
-		t.Fatal("expected backward clock jump to avoid suppressing alerts")
-	}
-
-	gate.recordSent(now)
-	gate.recordHealthy()
-	if got := gate.delay(); got != time.Minute {
-		t.Fatalf("expected healthy check to reset backoff to base cooldown %s, got %s", time.Minute, got)
-	}
-	if gate.allow(now.Add(30 * time.Second)) {
-		t.Fatal("expected anti-flapping base cooldown to still apply right after recovery")
-	}
-	if !gate.allow(now.Add(time.Minute)) {
-		t.Fatal("expected alert after base cooldown following recovery")
-	}
-
-	custom := loadAlertGate{base: 30 * time.Minute}
-	for range 3 {
-		custom.recordSent(now)
-	}
-	if got := custom.delay(); got != 30*time.Minute {
-		t.Fatalf("expected base cooldown above ceiling to be preserved, got %s", got)
-	}
-
-	disabled := loadAlertGate{}
-	disabled.recordSent(now)
-	if !disabled.allow(now) || disabled.delay() != 0 {
-		t.Fatalf("expected zero cooldown to disable suppression, got delay=%s", disabled.delay())
-	}
-}
-
-func TestWatchLoadStaysSilentOnHealthyHost(t *testing.T) {
-	t.Parallel()
-
-	probe := &fakeLoadProbe{interval: 5 * time.Millisecond}
-	sender := newRecordingSender()
-	startLoadLoop(t, probe, sender, time.Minute, func() {})
-
-	sender.expectSilence(t)
-	if probe.checks.Load() == 0 || probe.reports.Load() != 0 {
-		t.Fatalf("expected checks without reports, got %d checks and %d reports", probe.checks.Load(), probe.reports.Load())
-	}
-}
-
-func TestWatchLoadSurvivesFailures(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		probe        *fakeLoadProbe
-		name         string
-		wantAttempts int32
-	}{
-		{name: "unreadable load", probe: &fakeLoadProbe{overloadErr: errors.New("proc is gone")}},
-		{name: "failing report", probe: &fakeLoadProbe{overloaded: true, reportErr: errors.New("proc is gone")}, wantAttempts: 2},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			tc.probe.interval = 5 * time.Millisecond
-			sender := newRecordingSender()
-			startLoadLoop(t, tc.probe, sender, time.Hour, func() {})
-
-			sender.expectSilence(t)
-			if tc.probe.reports.Load() < tc.wantAttempts || tc.probe.checks.Load() < 2 {
-				t.Fatalf("expected the loop to keep checking, got %d checks and %d reports", tc.probe.checks.Load(), tc.probe.reports.Load())
-			}
-		})
-	}
-}
-
-func TestWatchLoadSurvivesDeliveryFailure(t *testing.T) {
-	t.Parallel()
-
-	probe := &fakeLoadProbe{interval: 5 * time.Millisecond, overloaded: true}
-	sender := newRecordingSender()
-	sender.failures.Store(1)
-	startLoadLoop(t, probe, sender, time.Hour, func() {})
-
-	sender.await(t)
-	if probe.reports.Load() < 2 {
-		t.Fatalf("expected the failed delivery not to trigger cooldown, got %d reports", probe.reports.Load())
-	}
-}
-
-func TestWatchLoadReportsProgressWhileIdle(t *testing.T) {
-	t.Parallel()
-
-	probe := &fakeLoadProbe{interval: time.Hour}
-	sender := newRecordingSender()
-	ticks := make(chan struct{}, 8)
-	startLoadLoop(t, probe, sender, time.Minute, func() {
-		select {
-		case ticks <- struct{}{}:
-		default:
-		}
+	monitor := defaultKernelMonitor(runner, notify.NewDispatcher(notify.Routing{}, sender), kernel.Settings{
+		ServerName: testServerName,
+		StatePath:  path,
+	}, kernelConsumers{
+		OOM:     &oom.Settings{ServerName: testServerName, Window: 15 * time.Minute},
+		Storage: &storage.Settings{ServerName: testServerName, Cooldown: time.Hour},
 	})
 
-	for range 3 {
-		select {
-		case <-ticks:
-		case <-time.After(5 * time.Second):
-			t.Fatal("expected the idle loop to keep reporting progress")
-		}
+	stop := startLoop(t, "kernel monitor", func(ctx context.Context) {
+		monitor.Run(ctx, func() {})
+	})
+	defer stop(t)
+
+	storageReport := sender.await(t)
+	wantBody := regexp.MustCompile(`^Time: \d{4}-\d\d-\d\d \d\d:\d\d:\d\d\n\nBlock I/O — sdz: 1 message, (\d\d:\d\d:\d\d) - (\d\d:\d\d:\d\d)\n  I/O error, dev sdz, sector 2048 op 0x0:\(read\) flags 0x0 phys_seg 1 prio class 0$`)
+	stamps := wantBody.FindStringSubmatch(storageReport.Body)
+	if storageReport.Category != notify.CategoryStorage || storageReport.Title != "🗄 Storage Error: srv" || stamps == nil || stamps[1] != stamps[2] {
+		t.Fatalf("expected a storage error alert, got %+v", storageReport)
+	}
+
+	oomReport := sender.await(t)
+	if oomReport.Category != notify.CategoryOOM || oomReport.Title != "💀 OOM Kill: srv" {
+		t.Fatalf("expected the OOM kill to reach its own consumer, got %+v", oomReport)
+	}
+	if got := runner.sessions.Load(); got != 1 {
+		t.Fatalf("expected one kernel journal stream for both consumers, got %d sessions", got)
 	}
 }
 
@@ -378,36 +221,53 @@ func TestRunDaemonWithholdsWatchdogPingsFromSilentMonitor(t *testing.T) {
 	}
 }
 
-func TestRunDaemonStartsKernelMonitorOnlyWhenOOMIsEnabled(t *testing.T) {
+func TestRunDaemonStartsKernelMonitorForEveryEnabledConsumer(t *testing.T) {
 	t.Setenv("WATCHDOG_USEC", "")
 
-	enabled := newTestRig(t, testConfig())
-	stop := enabled.runUntilCanceled(t)
-	select {
-	case <-enabled.kernel.started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("expected the kernel journal monitor to start")
+	tests := []struct {
+		name       string
+		oom        bool
+		storage    bool
+		wantKernel bool
+	}{
+		{name: "both consumers", oom: true, storage: true, wantKernel: true},
+		{name: "only OOM kills", oom: true, wantKernel: true},
+		{name: "only storage errors", storage: true, wantKernel: true},
+		{name: "nothing to consume"},
 	}
-	if enabled.kernel.settings.ServerName != testServerName || enabled.kernel.settings.StatePath != enabled.env.statePath ||
-		enabled.kernel.settings.Monitor != oomMonitor || enabled.kernel.settings.Category != notify.CategoryOOM || enabled.kernel.notifier == nil {
-		t.Fatalf("unexpected kernel journal monitor wiring: %+v", enabled.kernel)
-	}
-	if enabled.kernel.sink.ServerName != testServerName || enabled.kernel.sink.Window != 15*time.Minute {
-		t.Fatalf("expected the OOM window to reach the sink: %+v", enabled.kernel.sink)
-	}
-	stop(t)
 
-	settings := testConfig()
-	settings.OOM = config.OOMConfig{}
-	disabled := newTestRig(t, settings)
-	stopDisabled := disabled.runUntilCanceled(t)
-	disabled.notify.await(t, "READY=1")
-	select {
-	case <-disabled.kernel.started:
-		t.Fatal("expected no kernel journal monitor while OOM monitoring is disabled")
-	case <-time.After(80 * time.Millisecond):
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			settings := testConfig()
+			settings.OOM.Enabled = tc.oom
+			settings.Storage.Enabled = tc.storage
+			rig := newTestRig(t, settings)
+			stop := rig.runUntilCanceled(t)
+
+			if tc.wantKernel {
+				select {
+				case <-rig.kernel.started:
+				case <-time.After(5 * time.Second):
+					t.Fatal("expected the kernel journal monitor to start")
+				}
+				if rig.kernel.settings.ServerName != testServerName || rig.kernel.settings.StatePath != rig.env.statePath || rig.kernel.notifier == nil {
+					t.Fatalf("unexpected kernel journal monitor wiring: %+v", rig.kernel)
+				}
+			} else {
+				rig.notify.await(t, "READY=1")
+				select {
+				case <-rig.kernel.started:
+					t.Fatal("expected no kernel journal monitor without a consumer")
+				case <-time.After(80 * time.Millisecond):
+				}
+			}
+			stop(t)
+
+			if (rig.kernel.consumers.OOM != nil) != tc.oom || (rig.kernel.consumers.Storage != nil) != tc.storage {
+				t.Fatalf("expected only the enabled monitors to consume the kernel journal, got %+v", rig.kernel.consumers)
+			}
+		})
 	}
-	stopDisabled(t)
 }
 
 func TestRunDaemonStartsRebootMonitorOnlyWhenEnabled(t *testing.T) {
@@ -456,24 +316,42 @@ func TestRunDaemonRunsTheHostRebootMonitor(t *testing.T) {
 }
 
 func TestRunDaemonWithholdsWatchdogPingsFromSilentKernelMonitor(t *testing.T) {
-	t.Setenv("WATCHDOG_USEC", "20000")
+	tests := []struct {
+		name    string
+		oom     bool
+		storage bool
+	}{
+		{name: "only OOM kills", oom: true},
+		{name: "only storage errors", storage: true},
+		{name: "both consumers", oom: true, storage: true},
+	}
 
-	rig := newTestRig(t, testConfig())
-	rig.kernel.progress = false
-	rig.runUntilCanceled(t)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("WATCHDOG_USEC", "20000")
 
-	rig.notify.await(t, "READY=1")
-	time.Sleep(80 * time.Millisecond)
-	if slices.Contains(rig.notify.recorded(), "WATCHDOG=1") {
-		t.Fatalf("expected a silent kernel stream to withhold the watchdog pings, got %v", rig.notify.recorded())
+			settings := testConfig()
+			settings.OOM.Enabled = tc.oom
+			settings.Storage.Enabled = tc.storage
+			rig := newTestRig(t, settings)
+			rig.kernel.progress = false
+			rig.runUntilCanceled(t)
+
+			rig.notify.await(t, "READY=1")
+			time.Sleep(80 * time.Millisecond)
+			if slices.Contains(rig.notify.recorded(), "WATCHDOG=1") {
+				t.Fatalf("expected a silent kernel stream to withhold the watchdog pings, got %v", rig.notify.recorded())
+			}
+		})
 	}
 }
 
-func TestRunDaemonPingsTheWatchdogWithoutOOMMonitor(t *testing.T) {
+func TestRunDaemonPingsTheWatchdogWithoutKernelConsumers(t *testing.T) {
 	t.Setenv("WATCHDOG_USEC", "20000")
 
 	settings := testConfig()
 	settings.OOM = config.OOMConfig{}
+	settings.Storage = config.StorageConfig{}
 	rig := newTestRig(t, settings)
 	rig.runUntilCanceled(t)
 

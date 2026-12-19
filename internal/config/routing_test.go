@@ -49,6 +49,11 @@ func TestBuildMultipleNamedChannelsOfSameType(t *testing.T) {
       "channels": ["mx-sec"],
       "fallback": ["tg-oncall"]
     },
+    "storage": {
+      "channels": ["mx-ops"],
+      "escalate": {"after": 3, "window": "20m", "channels": ["ntfy-ssh"]},
+      "fallback": ["tg-oncall"]
+    },
     "healthcheck": {
       "channels": ["tg-oncall"]
     }
@@ -72,6 +77,10 @@ func TestBuildMultipleNamedChannelsOfSameType(t *testing.T) {
 	}
 	assertRouteChannels(t, "audit", cfg.Routing.Audit, []string{"ntfy-ssh", "mx-sec"})
 	assertRouteChannels(t, "oom", cfg.Routing.OOM, []string{"ntfy-load"})
+	assertRouteChannels(t, "storage", cfg.Routing.Storage, []string{"mx-ops"})
+	if cfg.Routing.Storage.Escalate == nil || cfg.Routing.Storage.Escalate.After != 3 || cfg.Routing.Storage.Escalate.Window != 20*time.Minute {
+		t.Fatalf("expected storage alerts to escalate, got %+v", cfg.Routing.Storage)
+	}
 	others := map[string]*RouteRule{
 		"load":        cfg.Routing.Load,
 		"disk":        cfg.Routing.Disk,

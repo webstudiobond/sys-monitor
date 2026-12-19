@@ -21,7 +21,6 @@ import (
 	"github.com/webstudiobond/sys-monitor/internal/config"
 	"github.com/webstudiobond/sys-monitor/internal/kernel"
 	"github.com/webstudiobond/sys-monitor/internal/notify"
-	"github.com/webstudiobond/sys-monitor/internal/oom"
 	"github.com/webstudiobond/sys-monitor/internal/reboot"
 	"github.com/webstudiobond/sys-monitor/internal/state"
 )
@@ -53,6 +52,11 @@ func testConfig() *config.Config {
 		Audit:  config.AuditConfig{RepeatWindow: 10 * time.Minute, Whitelist: []config.WhitelistRule{{User: "deploy"}}},
 		OOM:    config.OOMConfig{Enabled: true, Window: 15 * time.Minute},
 		Reboot: config.RebootConfig{Enabled: true},
+		Storage: config.StorageConfig{
+			Enabled:  true,
+			Burst:    30 * time.Second,
+			Cooldown: time.Hour,
+		},
 		Channels: []config.ChannelConfig{
 			{
 				Name: "ntfy-main",
@@ -171,11 +175,11 @@ func (a *fakeAuditRun) Run(ctx context.Context, progress func()) {
 }
 
 type fakeKernelRun struct {
-	started  chan struct{}
-	notifier notify.Notifier
-	settings kernel.Settings
-	sink     oom.Settings
-	progress bool
+	started   chan struct{}
+	notifier  notify.Notifier
+	consumers kernelConsumers
+	settings  kernel.Settings
+	progress  bool
 }
 
 func (k *fakeKernelRun) Run(ctx context.Context, progress func()) {
@@ -210,10 +214,12 @@ func (r *fakeRebootRun) Run(ctx context.Context) {
 }
 
 type streamRunner struct {
-	lines []string
+	lines    []string
+	sessions atomic.Int32
 }
 
 func (r *streamRunner) Run(ctx context.Context, spec *cmdexec.Spec) error {
+	r.sessions.Add(1)
 	for _, line := range r.lines {
 		if _, err := fmt.Fprintln(spec.Stdout, line); err != nil {
 			return err
@@ -376,10 +382,10 @@ func newTestRig(t *testing.T, settings *config.Config) *testRig {
 			rig.audit.settings = current
 			return rig.audit
 		},
-		newKernel: func(_ cmdexec.Runner, notifier notify.Notifier, current kernel.Settings, sink oom.Settings) kernelRun {
+		newKernel: func(_ cmdexec.Runner, notifier notify.Notifier, current kernel.Settings, consumers kernelConsumers) kernelRun {
 			rig.kernel.notifier = notifier
 			rig.kernel.settings = current
-			rig.kernel.sink = sink
+			rig.kernel.consumers = consumers
 			return rig.kernel
 		},
 		newReboot: func(notifier notify.Notifier, current reboot.Settings) rebootRun {

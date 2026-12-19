@@ -73,6 +73,7 @@ func runConfigValidateCmd(ctx context.Context, args []string, out, errOut io.Wri
 	writeFormatted(out, "  whitelist:      %d rule(s)\n", len(settings.Audit.Whitelist))
 	writeFormatted(out, "  oom monitoring: %s\n", formatOOM(settings.OOM))
 	writeFormatted(out, "  reboot alerts:  %s\n", formatSwitch(settings.Reboot.Enabled))
+	writeFormatted(out, "  storage errors: %s\n", formatStorage(settings.Storage))
 	for _, path := range env.inodeWarnings(settings.Disk.Mounts) {
 		writeFormatted(errOut, "warning: %s does not report inode counts; inode_threshold_pct is ignored\n", path)
 	}
@@ -84,6 +85,17 @@ func formatSwitch(enabled bool) string {
 		return "on"
 	}
 	return "off"
+}
+
+func formatStorage(settings config.StorageConfig) string {
+	switch {
+	case !settings.Enabled:
+		return formatSwitch(false)
+	case settings.Burst <= 0:
+		return fmt.Sprintf("on, first error at once, cooldown %s", settings.Cooldown)
+	default:
+		return fmt.Sprintf("on, burst %s, cooldown %s", settings.Burst, settings.Cooldown)
+	}
 }
 
 func formatOOM(settings config.OOMConfig) string {
@@ -169,7 +181,7 @@ func runHealthcheckCmd(ctx context.Context, args []string, out io.Writer, env *e
 	now := env.now()
 	saved, err := state.Load(env.statePath)
 	if err != nil {
-		message := unreadableStateMessage(settings.ServerName, err, now, settings.OOM.Enabled)
+		message := unreadableStateMessage(settings.ServerName, err, now, settings)
 		if sendErr := notify.NewDispatcher(buildRouting(settings.Routing), env.senders(settings)...).Send(ctx, message); sendErr != nil {
 			return fmt.Errorf("read daemon state: %w", errors.Join(err, fmt.Errorf("send daemon state alert: %w", sendErr)))
 		}
@@ -183,7 +195,7 @@ func runHealthcheckCmd(ctx context.Context, args []string, out io.Writer, env *e
 		return nil
 	}
 
-	message := silentDaemonMessage(settings.ServerName, saved.SavedAt, now, settings.OOM.Enabled)
+	message := silentDaemonMessage(settings.ServerName, saved.SavedAt, now, settings)
 	if err := notify.NewDispatcher(buildRouting(settings.Routing), env.senders(settings)...).Send(ctx, message); err != nil {
 		return fmt.Errorf("send daemon heartbeat alert: %w", err)
 	}
@@ -196,7 +208,7 @@ func healthcheckTitle(server string) string {
 	return "⚠ sys-monitor: " + server
 }
 
-func silentDaemonMessage(server string, savedAt, now time.Time, oomEnabled bool) notify.Message {
+func silentDaemonMessage(server string, savedAt, now time.Time, settings *config.Config) notify.Message {
 	status := "The monitoring daemon has never reported a heartbeat."
 	if !savedAt.IsZero() {
 		status = fmt.Sprintf("The monitoring daemon has not reported for %s, the last heartbeat was at %s.",
@@ -206,22 +218,34 @@ func silentDaemonMessage(server string, savedAt, now time.Time, oomEnabled bool)
 		Category: notify.CategoryHealthcheck,
 		Title:    healthcheckTitle(server),
 		Body: fmt.Sprintf("Alert Time: %s\n\n%s\n%s are not monitored until it is back.",
-			now.Format(time.DateTime), status, unmonitored(oomEnabled)),
+			now.Format(time.DateTime), status, unmonitored(settings)),
 	}
 }
 
-func unreadableStateMessage(server string, cause error, now time.Time, oomEnabled bool) notify.Message {
+func unreadableStateMessage(server string, cause error, now time.Time, settings *config.Config) notify.Message {
 	return notify.Message{
 		Category: notify.CategoryHealthcheck,
 		Title:    healthcheckTitle(server),
 		Body: fmt.Sprintf("Alert Time: %s\n\nThe monitoring daemon state cannot be read: %v.\n%s may not be monitored properly until it is checked.",
-			now.Format(time.DateTime), cause, unmonitored(oomEnabled)),
+			now.Format(time.DateTime), cause, unmonitored(settings)),
 	}
 }
 
-func unmonitored(oomEnabled bool) string {
-	if oomEnabled {
-		return "SSH logins, OOM kills, and the load average"
+func unmonitored(settings *config.Config) string {
+	monitored := make([]string, 0, 4)
+	monitored = append(monitored, "SSH logins")
+	if settings.OOM.Enabled {
+		monitored = append(monitored, "OOM kills")
 	}
-	return "SSH logins and the load average"
+	if settings.Storage.Enabled {
+		monitored = append(monitored, "storage errors")
+	}
+	monitored = append(monitored, "the load average")
+
+	last := len(monitored) - 1
+	conjunction := " and "
+	if last > 1 {
+		conjunction = ", and "
+	}
+	return strings.Join(monitored[:last], ", ") + conjunction + monitored[last]
 }

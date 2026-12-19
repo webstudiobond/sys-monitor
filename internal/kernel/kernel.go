@@ -38,17 +38,15 @@ type Sink interface {
 	Pending() bool
 }
 
-// Settings tunes the kernel journal monitor. Monitor names the feature it serves in alerts about the
-// stream itself, and StatePath is where the cursor is persisted; empty disables persistence.
+// Settings tunes the kernel journal monitor. StatePath is where the cursor is persisted; empty
+// disables persistence.
 type Settings struct {
 	ServerName string
 	StatePath  string
-	Monitor    string
-	Category   notify.Category
 }
 
-// Monitor follows the kernel journal, reports stream problems in the name of the feature it
-// serves, and persists the position that every sink has fully reported.
+// Monitor follows the kernel journal, reports stream problems as healthchecks of the daemon, and
+// persists the position that every sink has fully reported.
 type Monitor struct {
 	sender          notify.Notifier
 	runner          cmdexec.Runner
@@ -56,8 +54,6 @@ type Monitor struct {
 	clock           func() time.Time
 	path            string
 	server          string
-	label           string
-	category        notify.Category
 	sinks           []Sink
 	downtime        time.Duration
 	heartbeat       time.Duration
@@ -77,8 +73,6 @@ func NewMonitor(runner cmdexec.Runner, notifier notify.Notifier, settings Settin
 		clock:           time.Now,
 		path:            settings.StatePath,
 		server:          settings.ServerName,
-		label:           settings.Monitor,
-		category:        settings.Category,
 		sinks:           sinks,
 		heartbeat:       heartbeatInterval,
 		tick:            progressInterval,

@@ -8,14 +8,13 @@ import (
 	"time"
 
 	"github.com/webstudiobond/sys-monitor/internal/journal"
-	"github.com/webstudiobond/sys-monitor/internal/notify"
 )
 
 func TestNewMonitorUsesSettingsAndIntervals(t *testing.T) {
 	t.Parallel()
 
-	monitor := NewMonitor(nil, nil, Settings{ServerName: serverName, StatePath: "state.json", Monitor: monitorLabel, Category: notify.CategoryOOM}, newSink())
-	if monitor.server != serverName || monitor.path != "state.json" || monitor.label != monitorLabel || monitor.category != notify.CategoryOOM || len(monitor.sinks) != 1 {
+	monitor := NewMonitor(nil, nil, Settings{ServerName: serverName, StatePath: "state.json"}, newSink())
+	if monitor.server != serverName || monitor.path != "state.json" || len(monitor.sinks) != 1 {
 		t.Fatalf("unexpected monitor settings: %+v", monitor)
 	}
 	if monitor.heartbeat != heartbeatInterval || monitor.tick != progressInterval || monitor.grace != journal.BacklogGrace ||

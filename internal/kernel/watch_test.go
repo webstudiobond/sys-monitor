@@ -137,7 +137,7 @@ func TestWatchAlertsOnceOnOversizedJournalRecordsAndContinues(t *testing.T) {
 	records := h.sink.awaitRecords(t, 1)
 
 	alert := h.await(t)
-	if alert.Category != notify.CategoryOOM || !strings.Contains(alert.Title, "OOM Monitor") ||
+	if alert.Category != notify.CategoryHealthcheck || alert.Title != kernelAlert ||
 		!strings.Contains(alert.Body, "Skipped an oversized kernel journal record") || !strings.Contains(alert.Body, "limit 262144 bytes") {
 		t.Fatalf("unexpected oversized alert %+v", alert)
 	}

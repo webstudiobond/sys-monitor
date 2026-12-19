@@ -19,6 +19,7 @@ type fileConfig struct {
 	Units      *fileUnits                 `json:"units"`
 	OOM        *fileOOM                   `json:"oom"`
 	Reboot     *fileReboot                `json:"reboot"`
+	Storage    *fileStorage               `json:"storage"`
 	Load       fileLoad                   `json:"load"`
 	ServerName string                     `json:"server_name"`
 	Audit      fileAudit                  `json:"audit"`
@@ -109,6 +110,11 @@ func buildConfig(raw *fileConfig) (*Config, error) {
 		return nil, err
 	}
 
+	storageCfg, err := buildStorage(raw.Storage)
+	if err != nil {
+		return nil, err
+	}
+
 	channels, known, err := buildChannels(raw.Channels)
 	if err != nil {
 		return nil, err
@@ -127,6 +133,7 @@ func buildConfig(raw *fileConfig) (*Config, error) {
 		Units:      unitsCfg,
 		OOM:        oomCfg,
 		Reboot:     buildReboot(raw.Reboot),
+		Storage:    storageCfg,
 		Routing:    routing,
 		Load:       loadCfg,
 	}, nil

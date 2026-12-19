@@ -45,6 +45,7 @@ type Config struct {
 	Load       LoadConfig
 	OOM        OOMConfig
 	Reboot     RebootConfig
+	Storage    StorageConfig
 }
 
 // UnitsConfig keeps the settings of watched systemd unit failure monitoring.
@@ -100,6 +101,15 @@ type RebootConfig struct {
 	Enabled bool
 }
 
+// StorageConfig keeps the settings of the storage error monitor. Burst is how long errors that
+// follow the first one are collected before they are reported together; zero reports the first
+// error at once. Cooldown is how long one device and error class then holds back the next report.
+type StorageConfig struct {
+	Enabled  bool
+	Burst    time.Duration
+	Cooldown time.Duration
+}
+
 // ChannelConfig describes one named notification destination.
 type ChannelConfig struct {
 	Telegram TelegramConfig
@@ -140,6 +150,7 @@ type RoutingConfig struct {
 	Units       *RouteRule
 	OOM         *RouteRule
 	Reboot      *RouteRule
+	Storage     *RouteRule
 	Healthcheck *RouteRule
 }
 

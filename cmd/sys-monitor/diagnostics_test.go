@@ -40,6 +40,7 @@ func TestRunConfigCmdSummarizesConfiguration(t *testing.T) {
   whitelist:      1 rule(s)
   oom monitoring: on, window 15m0s
   reboot alerts:  on
+  storage errors: on, burst 30s, cooldown 1h0m0s
 `,
 		},
 		{
@@ -59,6 +60,7 @@ func TestRunConfigCmdSummarizesConfiguration(t *testing.T) {
   whitelist:      1 rule(s)
   oom monitoring: on, window 15m0s
   reboot alerts:  on
+  storage errors: on, burst 30s, cooldown 1h0m0s
 `,
 		},
 	}
@@ -139,6 +141,49 @@ func TestRunConfigCmdReportsDisabledRebootReports(t *testing.T) {
 	})
 	if !strings.Contains(got, "  reboot alerts:  off\n") {
 		t.Fatalf("expected reboot reports to be reported as off, got %q", got)
+	}
+}
+
+func TestRunConfigCmdSummarisesStorageErrors(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		want    string
+		storage config.StorageConfig
+	}{
+		{
+			name:    "custom timings",
+			want:    "  storage errors: on, burst 5m0s, cooldown 24h0m0s\n",
+			storage: config.StorageConfig{Enabled: true, Burst: 5 * time.Minute, Cooldown: 24 * time.Hour},
+		},
+		{
+			name:    "first error at once",
+			want:    "  storage errors: on, first error at once, cooldown 30m0s\n",
+			storage: config.StorageConfig{Enabled: true, Cooldown: 30 * time.Minute},
+		},
+		{
+			name:    "switched off",
+			want:    "  storage errors: off\n",
+			storage: config.StorageConfig{Burst: 30 * time.Second, Cooldown: time.Hour},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			settings := testConfig()
+			settings.Storage = tc.storage
+			rig := newTestRig(t, settings)
+
+			got := captureOutput(t, func(out io.Writer) error {
+				return runConfigValidateCmd(t.Context(), nil, out, io.Discard, rig.env)
+			})
+			if !strings.Contains(got, tc.want) {
+				t.Fatalf("expected the summary to contain %q, got %q", tc.want, got)
+			}
+		})
 	}
 }
 
@@ -476,13 +521,13 @@ func TestSilentDaemonMessage(t *testing.T) {
 
 	now := time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC)
 
-	never := silentDaemonMessage("srv", time.Time{}, now, true)
+	never := silentDaemonMessage("srv", time.Time{}, now, testConfig())
 	if never.Category != notify.CategoryHealthcheck || never.Title != "⚠ sys-monitor: srv" ||
-		never.Body != "Alert Time: 2026-03-04 05:06:07\n\nThe monitoring daemon has never reported a heartbeat.\nSSH logins, OOM kills, and the load average are not monitored until it is back." {
+		never.Body != "Alert Time: 2026-03-04 05:06:07\n\nThe monitoring daemon has never reported a heartbeat.\nSSH logins, OOM kills, storage errors, and the load average are not monitored until it is back." {
 		t.Fatalf("unexpected message %q:\n%s", never.Title, never.Body)
 	}
 
-	stale := silentDaemonMessage("srv", now.Add(-2*time.Hour), now, false)
+	stale := silentDaemonMessage("srv", now.Add(-2*time.Hour), now, &config.Config{})
 	want := "Alert Time: 2026-03-04 05:06:07\n\nThe monitoring daemon has not reported for 2h0m0s, the last heartbeat was at 2026-03-04 03:06:07.\nSSH logins and the load average are not monitored until it is back."
 	if stale.Body != want {
 		t.Fatalf("expected %q, got %q", want, stale.Body)
@@ -493,14 +538,44 @@ func TestUnreadableStateMessage(t *testing.T) {
 	t.Parallel()
 
 	now := time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC)
-	msg := unreadableStateMessage("health.example.com", errors.New("corrupt json"), now, true)
-	want := "Alert Time: 2026-03-04 05:06:07\n\nThe monitoring daemon state cannot be read: corrupt json.\nSSH logins, OOM kills, and the load average may not be monitored properly until it is checked."
+	msg := unreadableStateMessage("health.example.com", errors.New("corrupt json"), now, testConfig())
+	want := "Alert Time: 2026-03-04 05:06:07\n\nThe monitoring daemon state cannot be read: corrupt json.\nSSH logins, OOM kills, storage errors, and the load average may not be monitored properly until it is checked."
 	if msg.Category != notify.CategoryHealthcheck || msg.Title != "⚠ sys-monitor: health.example.com" || msg.Body != want {
 		t.Fatalf("unexpected unreadable state message %q:\n%s", msg.Title, msg.Body)
 	}
 
-	plain := unreadableStateMessage("health.example.com", nil, now, false)
+	plain := unreadableStateMessage("health.example.com", nil, now, &config.Config{})
 	if want := "Alert Time: 2026-03-04 05:06:07\n\nThe monitoring daemon state cannot be read: <nil>.\nSSH logins and the load average may not be monitored properly until it is checked."; plain.Body != want {
 		t.Fatalf("expected %q, got %q", want, plain.Body)
+	}
+}
+
+func TestUnmonitoredListsTheEnabledKernelMonitors(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		want    string
+		oom     bool
+		storage bool
+	}{
+		{name: "both monitors", oom: true, storage: true, want: "SSH logins, OOM kills, storage errors, and the load average"},
+		{name: "OOM kills alone", oom: true, want: "SSH logins, OOM kills, and the load average"},
+		{name: "storage errors alone", storage: true, want: "SSH logins, storage errors, and the load average"},
+		{name: "neither", want: "SSH logins and the load average"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			settings := &config.Config{
+				OOM:     config.OOMConfig{Enabled: tc.oom},
+				Storage: config.StorageConfig{Enabled: tc.storage},
+			}
+			if got := unmonitored(settings); got != tc.want {
+				t.Fatalf("expected %q, got %q", tc.want, got)
+			}
+		})
 	}
 }

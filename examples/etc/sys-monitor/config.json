@@ -59,6 +59,11 @@
   "reboot": {
     "enabled": true
   },
+  "storage": {
+    "enabled": true,
+    "burst": "30s",
+    "cooldown": "1h"
+  },
   "channels": {
     "ntfy-ssh": {
       "type": "ntfy",
@@ -133,6 +138,15 @@
     },
     "reboot": {
       "channels": ["matrix-ops"],
+      "fallback": ["tg-fallback"]
+    },
+    "storage": {
+      "channels": ["matrix-ops"],
+      "escalate": {
+        "after": 2,
+        "window": "12h",
+        "channels": ["matrix-v12"]
+      },
       "fallback": ["tg-fallback"]
     },
     "healthcheck": {

@@ -83,7 +83,7 @@ func (m *Monitor) handleOversized(ctx context.Context, lastAlert *time.Time, siz
 		return
 	}
 	*lastAlert = now
-	if err := m.sender.Send(ctx, oversizedMessage(m.category, m.label, m.server, size, journal.LineLimit, now)); err != nil {
+	if err := m.sender.Send(ctx, oversizedMessage(m.server, size, journal.LineLimit, now)); err != nil {
 		m.logger.Error("oversized kernel journal alert cannot be delivered", "error", err)
 	}
 }
