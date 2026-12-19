@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -11,8 +12,11 @@ import (
 
 	"github.com/webstudiobond/sys-monitor/internal/audit"
 	"github.com/webstudiobond/sys-monitor/internal/config"
+	"github.com/webstudiobond/sys-monitor/internal/kernel"
 	"github.com/webstudiobond/sys-monitor/internal/load"
 	"github.com/webstudiobond/sys-monitor/internal/notify"
+	"github.com/webstudiobond/sys-monitor/internal/oom"
+	"github.com/webstudiobond/sys-monitor/internal/state"
 )
 
 func senderNames(senders []notify.Sender) []string {
@@ -53,13 +57,15 @@ func TestBuildRoutingConvertsRules(t *testing.T) {
 		},
 		Audit:       &config.RouteRule{Channels: []string{"ntfy-ssh"}},
 		Disk:        &config.RouteRule{Channels: []string{"ntfy-disk"}},
+		OOM:         &config.RouteRule{Channels: []string{"ntfy-oom"}},
 		Healthcheck: &config.RouteRule{Channels: []string{"tg-backup"}},
 	}
 	got := buildRouting(cfg)
 	if got.Default == nil || got.Default.Escalate == nil || got.Default.Escalate.After != 2 || !slices.Equal(got.Default.Fallback, []string{"tg-fallback"}) {
 		t.Fatalf("unexpected default route: %+v", got.Default)
 	}
-	if got.ByCategory[notify.CategoryAudit] == nil || got.ByCategory[notify.CategoryDisk] == nil || got.ByCategory[notify.CategoryHealthcheck] == nil || got.ByCategory[notify.CategoryLoad] != nil {
+	if got.ByCategory[notify.CategoryAudit] == nil || got.ByCategory[notify.CategoryDisk] == nil || got.ByCategory[notify.CategoryHealthcheck] == nil ||
+		got.ByCategory[notify.CategoryLoad] != nil || got.ByCategory[notify.CategoryOOM] == nil {
 		t.Fatalf("unexpected category routes: %+v", got.ByCategory)
 	}
 }
@@ -70,6 +76,7 @@ func TestDefaultMonitorsReadTheHost(t *testing.T) {
 	loadMonitor := defaultLoadMonitor(nil, config.LoadConfig{}, []string{"/"}, "")
 	diskMonitor := defaultDiskMonitor(config.DiskConfig{CheckInterval: 5 * time.Minute}, "")
 	auditMonitor := defaultAuditMonitor(nil, nil, audit.Settings{})
+	kernelMonitor := defaultKernelMonitor(nil, nil, kernel.Settings{}, oom.Settings{})
 	if _, ok := loadMonitor.(*load.Monitor); !ok {
 		t.Fatalf("expected the host load monitor, got %T", loadMonitor)
 	}
@@ -78,6 +85,9 @@ func TestDefaultMonitorsReadTheHost(t *testing.T) {
 	}
 	if _, ok := auditMonitor.(*audit.Monitor); !ok {
 		t.Fatalf("expected the host audit monitor, got %T", auditMonitor)
+	}
+	if _, ok := kernelMonitor.(*kernel.Monitor); !ok {
+		t.Fatalf("expected the host kernel journal monitor, got %T", kernelMonitor)
 	}
 	unitMonitor := defaultUnitMonitor(nil, config.UnitsConfig{CheckInterval: time.Minute, Watch: []string{"backup.service"}}, "", "")
 	if _, ok := unitMonitor.(*load.UnitMonitor); !ok {
@@ -89,6 +99,48 @@ func TestDefaultMonitorsReadTheHost(t *testing.T) {
 	if hostEnvironment(nil).statePath != audit.DefaultStatePath {
 		t.Fatalf("expected the state of the systemd state directory, got %q", audit.DefaultStatePath)
 	}
+}
+
+func TestKernelMonitorReportsOOMKillsThroughTheRealPipeline(t *testing.T) {
+	t.Parallel()
+
+	at := time.Now().Add(time.Hour)
+	path := filepath.Join(t.TempDir(), "state.json")
+	runner := &streamRunner{lines: []string{
+		journalJSON(t, "s=k;i=1", at, "cache-node invoked oom-killer: gfp_mask=0xcc0(GFP_KERNEL), order=0, oom_score_adj=0"),
+		journalJSON(t, "s=k;i=2", at, "oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=/,mems_allowed=0,oom_memcg=/system.slice/app-aaaa.scope,task_memcg=/system.slice/app-aaaa.scope/init.scope,task=worker,pid=501,uid=1000"),
+		journalJSON(t, "s=k;i=3", at, "Memory cgroup out of memory: Killed process 501 (worker) total-vm:2202009kB, anon-rss:492032kB, file-rss:4884kB, shmem-rss:0kB, UID:1000 pgtables:192kB oom_score_adj:200"),
+	}}
+	sender := newRecordingSender()
+	monitor := defaultKernelMonitor(runner, notify.NewDispatcher(notify.Routing{}, sender), kernel.Settings{
+		ServerName: testServerName,
+		StatePath:  path,
+		Monitor:    oomMonitor,
+		Category:   notify.CategoryOOM,
+	}, oom.Settings{ServerName: testServerName, Window: 15 * time.Minute})
+
+	stop := startLoop(t, "kernel monitor", func(ctx context.Context) {
+		monitor.Run(ctx, func() {})
+	})
+
+	message := sender.await(t)
+	if message.Category != notify.CategoryOOM || message.Title != "💀 OOM Kill: srv" ||
+		!strings.Contains(message.Body, "Victim: worker (pid 501, uid 1000, oom_score_adj 200)\n") ||
+		!strings.Contains(message.Body, "Scope: memory cgroup /system.slice/app-aaaa.scope\n") ||
+		!strings.Contains(message.Body, "Task cgroup: /system.slice/app-aaaa.scope/init.scope\n") ||
+		!strings.HasSuffix(message.Body, "Trigger: cache-node invoked oom-killer") {
+		t.Fatalf("expected a detailed OOM alert, got %+v", message)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if current, err := state.Load(path); err == nil && current.KernelCursor == "s=k;i=3" {
+			stop(t)
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("expected the reported kill to advance the persisted kernel cursor")
 }
 
 func TestWatchLoadReportsOverloadedHost(t *testing.T) {
@@ -318,6 +370,63 @@ func TestRunDaemonWithholdsWatchdogPingsFromSilentMonitor(t *testing.T) {
 	if slices.Contains(rig.notify.recorded(), "WATCHDOG=1") {
 		t.Fatalf("expected a silent monitor to withhold the watchdog pings, got %v", rig.notify.recorded())
 	}
+}
+
+func TestRunDaemonStartsKernelMonitorOnlyWhenOOMIsEnabled(t *testing.T) {
+	t.Setenv("WATCHDOG_USEC", "")
+
+	enabled := newTestRig(t, testConfig())
+	stop := enabled.runUntilCanceled(t)
+	select {
+	case <-enabled.kernel.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected the kernel journal monitor to start")
+	}
+	if enabled.kernel.settings.ServerName != testServerName || enabled.kernel.settings.StatePath != enabled.env.statePath ||
+		enabled.kernel.settings.Monitor != oomMonitor || enabled.kernel.settings.Category != notify.CategoryOOM || enabled.kernel.notifier == nil {
+		t.Fatalf("unexpected kernel journal monitor wiring: %+v", enabled.kernel)
+	}
+	if enabled.kernel.sink.ServerName != testServerName || enabled.kernel.sink.Window != 15*time.Minute {
+		t.Fatalf("expected the OOM window to reach the sink: %+v", enabled.kernel.sink)
+	}
+	stop(t)
+
+	settings := testConfig()
+	settings.OOM = config.OOMConfig{}
+	disabled := newTestRig(t, settings)
+	stopDisabled := disabled.runUntilCanceled(t)
+	disabled.notify.await(t, "READY=1")
+	select {
+	case <-disabled.kernel.started:
+		t.Fatal("expected no kernel journal monitor while OOM monitoring is disabled")
+	case <-time.After(80 * time.Millisecond):
+	}
+	stopDisabled(t)
+}
+
+func TestRunDaemonWithholdsWatchdogPingsFromSilentKernelMonitor(t *testing.T) {
+	t.Setenv("WATCHDOG_USEC", "20000")
+
+	rig := newTestRig(t, testConfig())
+	rig.kernel.progress = false
+	rig.runUntilCanceled(t)
+
+	rig.notify.await(t, "READY=1")
+	time.Sleep(80 * time.Millisecond)
+	if slices.Contains(rig.notify.recorded(), "WATCHDOG=1") {
+		t.Fatalf("expected a silent kernel stream to withhold the watchdog pings, got %v", rig.notify.recorded())
+	}
+}
+
+func TestRunDaemonPingsTheWatchdogWithoutOOMMonitor(t *testing.T) {
+	t.Setenv("WATCHDOG_USEC", "20000")
+
+	settings := testConfig()
+	settings.OOM = config.OOMConfig{}
+	rig := newTestRig(t, settings)
+	rig.runUntilCanceled(t)
+
+	rig.notify.await(t, "WATCHDOG=1")
 }
 
 func TestRunWithDaemonFlagsStartsTheDaemon(t *testing.T) {

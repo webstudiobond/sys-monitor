@@ -79,8 +79,10 @@ func sdNotify(ctx context.Context, state string) error {
 }
 
 type liveness struct {
-	audit atomic.Int64
-	load  atomic.Int64
+	audit          atomic.Int64
+	load           atomic.Int64
+	kernel         atomic.Int64
+	kernelRequired atomic.Bool
 }
 
 func (l *liveness) touchAudit() {
@@ -91,8 +93,19 @@ func (l *liveness) touchLoad() {
 	l.load.Store(time.Now().UnixNano())
 }
 
+func (l *liveness) touchKernel() {
+	l.kernel.Store(time.Now().UnixNano())
+}
+
+func (l *liveness) requireKernel() {
+	l.kernelRequired.Store(true)
+}
+
 func (l *liveness) healthy(now time.Time, staleAfter time.Duration) bool {
-	return advancing(l.load.Load(), now, staleAfter) && advancing(l.audit.Load(), now, staleAfter)
+	if !advancing(l.load.Load(), now, staleAfter) || !advancing(l.audit.Load(), now, staleAfter) {
+		return false
+	}
+	return !l.kernelRequired.Load() || advancing(l.kernel.Load(), now, staleAfter)
 }
 
 func advancing(last int64, now time.Time, staleAfter time.Duration) bool {

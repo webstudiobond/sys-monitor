@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -66,11 +65,7 @@ func cursorAt(index int) string {
 func journalLine(t *testing.T, cursor string, at time.Time, message string) string {
 	t.Helper()
 
-	raw, err := json.Marshal(journalRecord{Cursor: cursor, Realtime: strconv.FormatInt(at.UnixMicro(), 10), Message: json.RawMessage(strconv.Quote(message))})
-	if err != nil {
-		t.Fatalf("encode journal record: %v", err)
-	}
-	return string(raw)
+	return `{"__CURSOR":` + strconv.Quote(cursor) + `,"__REALTIME_TIMESTAMP":"` + strconv.FormatInt(at.UnixMicro(), 10) + `","MESSAGE":` + strconv.Quote(message) + `}`
 }
 
 func whitelistRule(user string, networks, fingerprints []string) config.WhitelistRule {

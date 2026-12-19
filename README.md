@@ -1,6 +1,6 @@
 # sys-monitor
 
-Single-binary monitor for Debian-based systems running systemd. Reports accepted SSH logins, high load, low disk space and inodes, and failed units to Telegram, Matrix, and ntfy.
+Single-binary monitor for Debian-based systems running systemd. Reports accepted SSH logins, high load, low disk space and inodes, failed units, and OOM kills to Telegram, Matrix, and ntfy.
 
 Opens no ports. Executes two binaries, `journalctl` and `systemctl`, by absolute path.
 
@@ -12,11 +12,14 @@ Opens no ports. Executes two binaries, `journalctl` and `systemctl`, by absolute
 | `load` | The 1-minute load average exceeds `threshold`, confirmed by Pressure Stall Information (PSI) when the kernel exposes it |
 | `disk` | A mount reaches `threshold_pct` (used space) or `inode_threshold_pct` (used inodes); re-alerts after `cooldown`, on each `escalation_step_pct` rise, or on each 1% rise at 98% and above. One alert per mount covers whichever resources are over their thresholds. |
 | `units` | A watched unit enters `failed`; once per failed invocation, with the last 10 journal lines |
+| `oom` | The kernel out-of-memory killer kills a process. The first kill after a quiet period is reported in detail; kills that follow within `oom.window` are condensed into one summary |
 | `healthcheck` | The daemon heartbeat is over 5 minutes old or its state is unreadable; checked hourly by timer |
 
 The `load` alert carries a one-second sample: CPU, memory, swap, disk and network throughput, filesystem usage, PSI, and the top five processes. Repeated `load` alerts back off from `cooldown` to 15 minutes.
 
-After a restart, logins accepted during downtime are replayed from the saved journal cursor, condensed into a single summary if more than 20 occurred or downtime exceeded 10 minutes.
+The `oom` alert names the victim, its memory, the memory cgroup, and the process that invoked the killer. When a service is killed, its unit usually fails too, so a `units` alert follows.
+
+After a restart, logins accepted during downtime are replayed from the saved journal cursor, condensed into a single summary if more than 20 occurred or downtime exceeded 10 minutes. OOM kills from the downtime are replayed the same way from the saved kernel journal cursor: the first in detail, the rest as one summary. The first start follows the live kernel journal and reports nothing from before it.
 
 ## Security
 
@@ -24,9 +27,9 @@ After a restart, logins accepted during downtime are replayed from the saved jou
 - Runs as the unprivileged `sys-monitor` user; journal access comes from the `systemd-journal` group. The unit drops all capabilities and sets `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateDevices`, `MemoryDenyWriteExecute`, `RestrictNamespaces`, `IPAddressDeny=link-local multicast`, `UMask=0077`, and a syscall allowlist of `@system-service` minus `@privileged` and `@resources`. The healthcheck unit additionally drops `systemd-journal` and sets `ProtectProc=invisible` and `ProcSubset=pid`.
 - The daemon receives its config via `LoadCredential=` and never accesses `/etc/sys-monitor` directly. Every load reads through `os.Root` with `O_NOFOLLOW`, verifies `root:root` ownership, mode `0400` (`0440` via `LoadCredential=`), and `dev`/`ino` stability against TOCTOU, and caps the file at 64 KiB. Unknown JSON keys are rejected.
 - Channel endpoints require HTTPS with TLS 1.3 and refuse redirects. Plain HTTP is allowed for loopback only, or anywhere with `allow_insecure_http`.
-- Tokens are redacted from errors before they reach the log. Message bodies are HTML-escaped for Telegram and Matrix. Non-printable bytes in process names and journal excerpts are escaped; excerpts are capped at 10 lines and 1.5 KB.
-- The systemd watchdog is pinged only while the load and SSH monitors are progressing, so systemd restarts a stalled daemon.
-- State (journal cursor, heartbeat, reported failures) is capped at 64 KiB, written atomically, and survives restarts.
+- Tokens are redacted from errors before they reach the log. Message bodies are HTML-escaped for Telegram and Matrix. Non-printable bytes in process names, kernel messages, and journal excerpts are escaped; excerpts are capped at 10 lines and 1.5 KB.
+- The systemd watchdog is pinged only while the load, SSH, and kernel journal monitors are progressing; the kernel journal monitor is required while OOM monitoring is on, so systemd restarts a stalled daemon.
+- State (journal cursors, heartbeat, reported failures) is capped at 64 KiB, written atomically, and survives restarts.
 
 ## Install
 
@@ -60,6 +63,8 @@ The package installs no config. Create `/etc/sys-monitor/config.json` for your h
 | `disk.escalation_step_pct` | `5` | Percentage-point increase since the last alert that triggers a re-alert before cooldown expires. |
 | `units.watch` | off | systemd units polled for the `failed` state. Up to 32 names; omit the `units` block to disable unit monitoring. |
 | `units.check_interval` | `1m` | How often watched units are polled. Minimum `15s`. |
+| `oom.enabled` | `true` | Reports processes killed by the kernel out-of-memory killer. |
+| `oom.window` | `15m` | Period in which kills that follow a reported one are condensed into one summary. Doubles after each busy window, up to 1 hour. `1m`–`1h`; `0s` reports every kill on its own. |
 
 Each `user` may appear in one whitelist rule only: list every network and key of that account in that rule. Rules without `user` may repeat. Every list takes 1–16 values, and the whole whitelist takes up to 512 `ip` and `fingerprint` values. A `/0` prefix is rejected because it would whitelist every address. A rule that sets both lists accepts any of its keys from any of its networks.
 
@@ -92,7 +97,7 @@ Routing:
 
 | Key | Description |
 | --- | --- |
-| `routing.<category>` | Delivery rule for one category: `audit`, `load`, `disk`, `units`, `healthcheck`, or `default`. |
+| `routing.<category>` | Delivery rule for one category: `audit`, `load`, `disk`, `units`, `oom`, `healthcheck`, or `default`. |
 | `routing.<category>.channels` | Primary destinations. Required, at least one. |
 | `routing.<category>.fallback` | Destinations tried only when every primary channel fails. Optional. |
 | `routing.<category>.escalate.after` | Number of alerts within `window` that triggers escalation. At least 2. |
@@ -101,7 +106,7 @@ Routing:
 
 A category without a rule follows `default`; without a `routing` block every channel receives every alert. `healthcheck` does not support `escalate`. `fallback` and `escalate.channels` must not overlap with `channels` or with each other.
 
-Partial delivery failures are retried per channel with backoff from 5 seconds to 5 minutes. `audit` alerts are retried until delivered.
+Partial delivery failures are retried per channel with backoff from 5 seconds to 5 minutes. `audit` and `oom` alerts are retried until delivered.
 
 Create and fill in the file:
 

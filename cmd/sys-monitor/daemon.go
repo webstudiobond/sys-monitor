@@ -11,8 +11,10 @@ import (
 	"github.com/webstudiobond/sys-monitor/internal/audit"
 	"github.com/webstudiobond/sys-monitor/internal/cmdexec"
 	"github.com/webstudiobond/sys-monitor/internal/config"
+	"github.com/webstudiobond/sys-monitor/internal/kernel"
 	"github.com/webstudiobond/sys-monitor/internal/load"
 	"github.com/webstudiobond/sys-monitor/internal/notify"
+	"github.com/webstudiobond/sys-monitor/internal/oom"
 )
 
 const (
@@ -20,6 +22,7 @@ const (
 	progressStaleAfter   = 90 * time.Second
 	maxLoadCooldown      = 15 * time.Minute
 	maxLoadCooldownShift = 4
+	oomMonitor           = "OOM"
 )
 
 type loadProbe interface {
@@ -44,12 +47,17 @@ type auditRun interface {
 	Run(ctx context.Context, progress func())
 }
 
+type kernelRun interface {
+	Run(ctx context.Context, progress func())
+}
+
 type environment struct {
 	loadConfig     func(context.Context) (*config.Config, error)
 	validateMounts func([]string) error
 	validateUnits  func(context.Context, []string) error
 	inodeWarnings  func([]config.DiskMountConfig) []string
 	newAudit       func(cmdexec.Runner, notify.Notifier, audit.Settings) auditRun
+	newKernel      func(cmdexec.Runner, notify.Notifier, kernel.Settings, oom.Settings) kernelRun
 	newLoad        func(cmdexec.Runner, config.LoadConfig, []string, string) loadProbe
 	newDisk        func(config.DiskConfig, string) diskProbe
 	newUnits       func(cmdexec.Runner, config.UnitsConfig, string, string) unitProbe
@@ -71,6 +79,7 @@ func hostEnvironment(runner cmdexec.Runner) *environment {
 		},
 		inodeWarnings: load.MountsWithoutInodes,
 		newAudit:      defaultAuditMonitor,
+		newKernel:     defaultKernelMonitor,
 		newLoad:       defaultLoadMonitor,
 		newDisk:       defaultDiskMonitor,
 		newUnits:      defaultUnitMonitor,
@@ -98,6 +107,10 @@ func defaultUnitMonitor(runner cmdexec.Runner, settings config.UnitsConfig, serv
 
 func defaultAuditMonitor(runner cmdexec.Runner, notifier notify.Notifier, settings audit.Settings) auditRun {
 	return audit.NewMonitor(runner, notifier, settings)
+}
+
+func defaultKernelMonitor(runner cmdexec.Runner, notifier notify.Notifier, settings kernel.Settings, sink oom.Settings) kernelRun {
+	return kernel.NewMonitor(runner, notifier, settings, oom.NewSink(notifier, sink))
 }
 
 func runDaemon(ctx context.Context, env *environment) error {
@@ -140,6 +153,18 @@ func runDaemon(ctx context.Context, env *environment) error {
 	wg.Go(func() {
 		auditMonitor.Run(ctx, alive.touchAudit)
 	})
+	if settings.OOM.Enabled {
+		kernelMonitor := env.newKernel(env.runner, dispatcher, kernel.Settings{
+			ServerName: settings.ServerName,
+			StatePath:  env.statePath,
+			Monitor:    oomMonitor,
+			Category:   notify.CategoryOOM,
+		}, oom.Settings{ServerName: settings.ServerName, Window: settings.OOM.Window})
+		alive.requireKernel()
+		wg.Go(func() {
+			kernelMonitor.Run(ctx, alive.touchKernel)
+		})
+	}
 
 	ping, err := watchdogInterval()
 	if err != nil && !errors.Is(err, errNoWatchdog) {
@@ -179,7 +204,7 @@ func buildSenders(settings *config.Config) []notify.Sender {
 
 func buildRouting(cfg config.RoutingConfig) notify.Routing {
 	routing := notify.Routing{Default: convertRouteRule(cfg.Default)}
-	byCategory := make(map[notify.Category]*notify.Route, 5)
+	byCategory := make(map[notify.Category]*notify.Route, 6)
 	for _, item := range []struct {
 		rule     *config.RouteRule
 		category notify.Category
@@ -188,6 +213,7 @@ func buildRouting(cfg config.RoutingConfig) notify.Routing {
 		{category: notify.CategoryLoad, rule: cfg.Load},
 		{category: notify.CategoryDisk, rule: cfg.Disk},
 		{category: notify.CategoryUnits, rule: cfg.Units},
+		{category: notify.CategoryOOM, rule: cfg.OOM},
 		{category: notify.CategoryHealthcheck, rule: cfg.Healthcheck},
 	} {
 		if converted := convertRouteRule(item.rule); converted != nil {

@@ -15,13 +15,14 @@ import (
 )
 
 var savedFixture = State{
-	Cursor:      "s=5f1a;i=4c2;b=9d3;m=1a2;t=5e7;x=3c4",
-	SavedAt:     time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC),
-	FailedUnits: map[string]string{"bro-full.service": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+	Cursor:       "s=5f1a;i=4c2;b=9d3;m=1a2;t=5e7;x=3c4",
+	KernelCursor: "s=2b7c;i=9e1;b=4d6",
+	SavedAt:      time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC),
+	FailedUnits:  map[string]string{"bro-full.service": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
 }
 
 func isZeroState(current State) bool {
-	return current.Cursor == "" && current.SavedAt.IsZero() && len(current.FailedUnits) == 0
+	return current.Cursor == "" && current.KernelCursor == "" && current.SavedAt.IsZero() && len(current.FailedUnits) == 0
 }
 
 func TestLoadYieldsFreshStateWithoutFile(t *testing.T) {
@@ -42,7 +43,8 @@ func TestSaveThenLoadRoundTrip(t *testing.T) {
 	}
 
 	current, err := Load(path)
-	if err != nil || !current.SavedAt.Equal(savedFixture.SavedAt) || current.Cursor != savedFixture.Cursor || !maps.Equal(current.FailedUnits, savedFixture.FailedUnits) {
+	if err != nil || !current.SavedAt.Equal(savedFixture.SavedAt) || current.Cursor != savedFixture.Cursor ||
+		current.KernelCursor != savedFixture.KernelCursor || !maps.Equal(current.FailedUnits, savedFixture.FailedUnits) {
 		t.Fatalf("expected %+v, got %+v, %v", savedFixture, current, err)
 	}
 }

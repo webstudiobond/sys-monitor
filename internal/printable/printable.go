@@ -1,4 +1,7 @@
-package load
+// Package printable makes untrusted system text safe to forward: terminal control sequences,
+// malformed bytes, and bidi controls become visible escapes instead of being interpreted by the
+// reader's terminal or chat client.
+package printable
 
 import (
 	"fmt"
@@ -7,7 +10,9 @@ import (
 	"unicode/utf8"
 )
 
-func printableText(text string) string {
+// Text returns text with every non-printable rune replaced by a visible escape such as \x1b or
+// \u202e.
+func Text(text string) string {
 	var clean strings.Builder
 	clean.Grow(len(text))
 	for index := 0; index < len(text); {
@@ -20,6 +25,12 @@ func printableText(text string) string {
 		index += size
 	}
 	return clean.String()
+}
+
+// Clip returns Text(text) cut to at most limit bytes without splitting a rune; a non-positive limit
+// keeps the whole escaped text.
+func Clip(text string, limit int) string {
+	return truncate(Text(text), limit)
 }
 
 func escapeNonPrintable(char rune, raw byte, size int) (string, bool) {
@@ -38,4 +49,15 @@ func formatRuneEscape(char rune) string {
 		return fmt.Sprintf(`\u%04x`, char)
 	}
 	return fmt.Sprintf(`\U%08x`, char)
+}
+
+func truncate(text string, limit int) string {
+	if limit <= 0 || len(text) <= limit {
+		return text
+	}
+	end := limit
+	for end > 0 && !utf8.RuneStart(text[end]) {
+		end--
+	}
+	return text[:end]
 }

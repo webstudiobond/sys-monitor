@@ -45,6 +45,7 @@ type fileRouting struct {
 	Load        *fileRouteRule `json:"load"`
 	Disk        *fileRouteRule `json:"disk"`
 	Units       *fileRouteRule `json:"units"`
+	OOM         *fileRouteRule `json:"oom"`
 	Healthcheck *fileRouteRule `json:"healthcheck"`
 }
 
@@ -190,6 +191,7 @@ func buildRouting(raw *fileRouting, known map[string]struct{}) (RoutingConfig, e
 		{target: &cfg.Load, src: raw.Load, scope: "routing.load", allow: true},
 		{target: &cfg.Disk, src: raw.Disk, scope: "routing.disk", allow: true},
 		{target: &cfg.Units, src: raw.Units, scope: "routing.units", allow: true},
+		{target: &cfg.OOM, src: raw.OOM, scope: "routing.oom", allow: true},
 		{target: &cfg.Healthcheck, src: raw.Healthcheck, scope: "routing.healthcheck", allow: false},
 	} {
 		if entry.src == nil {

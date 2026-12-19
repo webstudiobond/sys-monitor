@@ -43,6 +43,7 @@ type Config struct {
 	Units      UnitsConfig
 	Disk       DiskConfig
 	Load       LoadConfig
+	OOM        OOMConfig
 }
 
 // UnitsConfig keeps the settings of watched systemd unit failure monitoring.
@@ -86,6 +87,13 @@ type AuditConfig struct {
 	RepeatWindow time.Duration
 }
 
+// OOMConfig keeps the settings of the OOM kill monitor. Window is the period in which kills that
+// follow a reported one are condensed into one summary; zero reports every kill on its own.
+type OOMConfig struct {
+	Enabled bool
+	Window  time.Duration
+}
+
 // ChannelConfig describes one named notification destination.
 type ChannelConfig struct {
 	Telegram TelegramConfig
@@ -124,6 +132,7 @@ type RoutingConfig struct {
 	Load        *RouteRule
 	Disk        *RouteRule
 	Units       *RouteRule
+	OOM         *RouteRule
 	Healthcheck *RouteRule
 }
 

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/webstudiobond/sys-monitor/internal/journal"
 	"github.com/webstudiobond/sys-monitor/internal/notify"
 )
 
@@ -129,7 +130,7 @@ func TestStreamMessage(t *testing.T) {
 func TestOversizedMessage(t *testing.T) {
 	t.Parallel()
 
-	message := oversizedMessage("app.example.com", 300000, journalLineLimit, alertFixture)
+	message := oversizedMessage("app.example.com", 300000, journal.LineLimit, alertFixture)
 	want := "Alert Time: 2026-03-04 05:06:07\n\nSkipped an oversized SSH journal record (300000 bytes, limit 262144 bytes).\nMonitoring continues for subsequent journal records."
 	if message.Title != "⚠ SSH Monitor: app.example.com" || message.Body != want {
 		t.Fatalf("unexpected message %q:\n%s", message.Title, message.Body)

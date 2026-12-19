@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/webstudiobond/sys-monitor/internal/printable"
 )
 
 const (
@@ -183,9 +185,9 @@ func readProcessDetail(proc *procfs, pid int) (processDetail, bool) {
 		return processDetail{}, false
 	}
 	detail := parseProcessStatus(statusData)
-	detail.name = printableText(detail.name)
+	detail.name = printable.Text(detail.name)
 	if cgroupData, found := proc.readOptional(pidText + "/cgroup"); found {
-		detail.unit = printableText(parseCgroupUnit(cgroupData))
+		detail.unit = printable.Text(parseCgroupUnit(cgroupData))
 	}
 	return detail, true
 }

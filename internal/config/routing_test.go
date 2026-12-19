@@ -42,6 +42,9 @@ func TestBuildMultipleNamedChannelsOfSameType(t *testing.T) {
       "escalate": {"after": 2, "window": "10m", "channels": ["mx-ops"]},
       "fallback": ["tg-oncall"]
     },
+    "oom": {
+      "channels": ["ntfy-load"]
+    },
     "healthcheck": {
       "channels": ["tg-oncall"]
     }
@@ -63,11 +66,26 @@ func TestBuildMultipleNamedChannelsOfSameType(t *testing.T) {
 	if cfg.Routing.Default == nil || cfg.Routing.Default.Escalate == nil || cfg.Routing.Default.Escalate.After != 2 || cfg.Routing.Default.Escalate.Window != 15*time.Minute {
 		t.Fatalf("unexpected default routing: %+v", cfg.Routing.Default)
 	}
-	if cfg.Routing.Audit == nil || !slices.Equal(cfg.Routing.Audit.Channels, []string{"ntfy-ssh", "mx-sec"}) {
-		t.Fatalf("unexpected audit routing: %+v", cfg.Routing.Audit)
+	assertRouteChannels(t, "audit", cfg.Routing.Audit, []string{"ntfy-ssh", "mx-sec"})
+	assertRouteChannels(t, "oom", cfg.Routing.OOM, []string{"ntfy-load"})
+	others := map[string]*RouteRule{
+		"load":        cfg.Routing.Load,
+		"disk":        cfg.Routing.Disk,
+		"units":       cfg.Routing.Units,
+		"healthcheck": cfg.Routing.Healthcheck,
 	}
-	if cfg.Routing.Load == nil || cfg.Routing.Disk == nil || cfg.Routing.Units == nil || cfg.Routing.Healthcheck == nil {
-		t.Fatalf("expected load, disk, units, and healthcheck routes: %+v", cfg.Routing)
+	for name, rule := range others {
+		if rule == nil {
+			t.Fatalf("expected a %s route: %+v", name, cfg.Routing)
+		}
+	}
+}
+
+func assertRouteChannels(t *testing.T, name string, rule *RouteRule, want []string) {
+	t.Helper()
+
+	if rule == nil || !slices.Equal(rule.Channels, want) {
+		t.Fatalf("unexpected %s routing channels %q: %+v", name, want, rule)
 	}
 }
 

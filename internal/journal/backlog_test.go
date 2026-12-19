@@ -1,4 +1,4 @@
-package audit
+package journal
 
 import (
 	"testing"
@@ -8,14 +8,14 @@ import (
 func TestBacklogStaysInactiveWithoutSavedPosition(t *testing.T) {
 	t.Parallel()
 
-	current := newBacklog(0, false)
-	if current.collecting || current.deadline() != nil {
+	current := NewBacklog(0, false)
+	if current.Collecting() || current.Deadline() != nil {
 		t.Fatalf("expected no collection without a saved position: %+v", current)
 	}
 
-	current.arm(time.Hour)
-	current.close()
-	if current.collecting || current.deadline() != nil {
+	current.Arm(time.Hour)
+	current.Close()
+	if current.Collecting() || current.Deadline() != nil {
 		t.Fatalf("expected the backlog to stay idle: %+v", current)
 	}
 }
@@ -23,20 +23,20 @@ func TestBacklogStaysInactiveWithoutSavedPosition(t *testing.T) {
 func TestBacklogDeadlineEndsCollection(t *testing.T) {
 	t.Parallel()
 
-	current := newBacklog(2*time.Minute, true)
-	if !current.collecting || current.downtime != 2*time.Minute || current.deadline() != nil {
+	current := NewBacklog(2*time.Minute, true)
+	if !current.Collecting() || current.Downtime() != 2*time.Minute || current.Deadline() != nil {
 		t.Fatalf("expected a resumed run to collect missed logins: %+v", current)
 	}
 
-	current.arm(5 * time.Millisecond)
+	current.Arm(5 * time.Millisecond)
 	select {
-	case <-current.deadline():
+	case <-current.Deadline():
 	case <-time.After(5 * time.Second):
 		t.Fatal("expected the grace window to end")
 	}
 
-	current.close()
-	if current.collecting || current.timer != nil || current.deadline() != nil {
+	current.Close()
+	if current.Collecting() || current.timer != nil || current.Deadline() != nil {
 		t.Fatalf("expected the collection to be over: %+v", current)
 	}
 }
@@ -44,12 +44,12 @@ func TestBacklogDeadlineEndsCollection(t *testing.T) {
 func TestBacklogArmReloadsDeadline(t *testing.T) {
 	t.Parallel()
 
-	current := newBacklog(0, true)
-	current.arm(time.Hour)
-	first := current.deadline()
+	current := NewBacklog(0, true)
+	current.Arm(time.Hour)
+	first := current.Deadline()
 
-	current.arm(5 * time.Millisecond)
-	if reloaded := current.deadline(); reloaded == first {
+	current.Arm(5 * time.Millisecond)
+	if reloaded := current.Deadline(); reloaded == first {
 		t.Fatal("expected a new journal session to restart the grace window")
 	}
 
@@ -59,7 +59,7 @@ func TestBacklogArmReloadsDeadline(t *testing.T) {
 	default:
 	}
 	select {
-	case <-current.deadline():
+	case <-current.Deadline():
 	case <-time.After(5 * time.Second):
 		t.Fatal("expected the reloaded grace window to end")
 	}

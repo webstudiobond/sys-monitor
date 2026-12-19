@@ -71,10 +71,22 @@ func runConfigValidateCmd(ctx context.Context, args []string, out, errOut io.Wri
 	writeFormatted(out, "  watched units:  %s\n", formatWatchedUnits(settings.Units))
 	writeFormatted(out, "  repeat window:  %s\n", formatWindow(settings.Audit.RepeatWindow))
 	writeFormatted(out, "  whitelist:      %d rule(s)\n", len(settings.Audit.Whitelist))
+	writeFormatted(out, "  oom monitoring: %s\n", formatOOM(settings.OOM))
 	for _, path := range env.inodeWarnings(settings.Disk.Mounts) {
 		writeFormatted(errOut, "warning: %s does not report inode counts; inode_threshold_pct is ignored\n", path)
 	}
 	return nil
+}
+
+func formatOOM(settings config.OOMConfig) string {
+	switch {
+	case !settings.Enabled:
+		return "off"
+	case settings.Window <= 0:
+		return "on, every kill on its own"
+	default:
+		return "on, window " + settings.Window.String()
+	}
 }
 
 func formatWatchedUnits(units config.UnitsConfig) string {
@@ -149,7 +161,7 @@ func runHealthcheckCmd(ctx context.Context, args []string, out io.Writer, env *e
 	now := env.now()
 	saved, err := state.Load(env.statePath)
 	if err != nil {
-		message := unreadableStateMessage(settings.ServerName, err, now)
+		message := unreadableStateMessage(settings.ServerName, err, now, settings.OOM.Enabled)
 		if sendErr := notify.NewDispatcher(buildRouting(settings.Routing), env.senders(settings)...).Send(ctx, message); sendErr != nil {
 			return fmt.Errorf("read daemon state: %w", errors.Join(err, fmt.Errorf("send daemon state alert: %w", sendErr)))
 		}
@@ -163,7 +175,7 @@ func runHealthcheckCmd(ctx context.Context, args []string, out io.Writer, env *e
 		return nil
 	}
 
-	message := silentDaemonMessage(settings.ServerName, saved.SavedAt, now)
+	message := silentDaemonMessage(settings.ServerName, saved.SavedAt, now, settings.OOM.Enabled)
 	if err := notify.NewDispatcher(buildRouting(settings.Routing), env.senders(settings)...).Send(ctx, message); err != nil {
 		return fmt.Errorf("send daemon heartbeat alert: %w", err)
 	}
@@ -176,7 +188,7 @@ func healthcheckTitle(server string) string {
 	return "⚠ sys-monitor: " + server
 }
 
-func silentDaemonMessage(server string, savedAt, now time.Time) notify.Message {
+func silentDaemonMessage(server string, savedAt, now time.Time, oomEnabled bool) notify.Message {
 	status := "The monitoring daemon has never reported a heartbeat."
 	if !savedAt.IsZero() {
 		status = fmt.Sprintf("The monitoring daemon has not reported for %s, the last heartbeat was at %s.",
@@ -185,16 +197,23 @@ func silentDaemonMessage(server string, savedAt, now time.Time) notify.Message {
 	return notify.Message{
 		Category: notify.CategoryHealthcheck,
 		Title:    healthcheckTitle(server),
-		Body: fmt.Sprintf("Alert Time: %s\n\n%s\nSSH logins and the load average are not monitored until it is back.",
-			now.Format(time.DateTime), status),
+		Body: fmt.Sprintf("Alert Time: %s\n\n%s\n%s are not monitored until it is back.",
+			now.Format(time.DateTime), status, unmonitored(oomEnabled)),
 	}
 }
 
-func unreadableStateMessage(server string, cause error, now time.Time) notify.Message {
+func unreadableStateMessage(server string, cause error, now time.Time, oomEnabled bool) notify.Message {
 	return notify.Message{
 		Category: notify.CategoryHealthcheck,
 		Title:    healthcheckTitle(server),
-		Body: fmt.Sprintf("Alert Time: %s\n\nThe monitoring daemon state cannot be read: %v.\nSSH logins and the load average may not be monitored properly until it is checked.",
-			now.Format(time.DateTime), cause),
+		Body: fmt.Sprintf("Alert Time: %s\n\nThe monitoring daemon state cannot be read: %v.\n%s may not be monitored properly until it is checked.",
+			now.Format(time.DateTime), cause, unmonitored(oomEnabled)),
 	}
+}
+
+func unmonitored(oomEnabled bool) string {
+	if oomEnabled {
+		return "SSH logins, OOM kills, and the load average"
+	}
+	return "SSH logins and the load average"
 }

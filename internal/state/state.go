@@ -20,18 +20,23 @@ const (
 	maxStateSize = 64 * 1024
 )
 
+// DefaultPath is where systemd keeps the state file of the daemon.
+const DefaultPath = "/var/lib/sys-monitor/state.json"
+
 var (
 	stateMu         sync.Mutex
 	errCorruptState = errors.New("state file is corrupt")
 )
 
-// State is the durable position of monitors: Cursor points at the last fully handled journal
-// entry, SavedAt records when the daemon last wrote state, and FailedUnits tracks reported
-// failure keys for watched units across restarts.
+// State is the durable position of monitors: Cursor points at the last fully handled SSH journal
+// entry, KernelCursor at the last fully handled kernel journal entry, SavedAt records when the
+// daemon last wrote state, and FailedUnits tracks reported failure keys for watched units across
+// restarts.
 type State struct {
-	SavedAt     time.Time         `json:"saved_at"`
-	FailedUnits map[string]string `json:"failed_units,omitempty"`
-	Cursor      string            `json:"cursor"`
+	SavedAt      time.Time         `json:"saved_at"`
+	FailedUnits  map[string]string `json:"failed_units,omitempty"`
+	Cursor       string            `json:"cursor"`
+	KernelCursor string            `json:"kernel_cursor,omitempty"`
 }
 
 // Load reads the state stored at path; a missing directory or file yields a fresh state because a

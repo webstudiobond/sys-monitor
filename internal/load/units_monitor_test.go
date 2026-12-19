@@ -456,35 +456,6 @@ func TestIsValidInvocationID(t *testing.T) {
 	}
 }
 
-func TestTruncateUTF8(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name  string
-		text  string
-		want  string
-		limit int
-	}{
-		{name: "within the limit", text: "untrimmed", want: "untrimmed", limit: 12},
-		{name: "exactly the limit", text: "boundary", want: "boundary", limit: 8},
-		{name: "cut between runes", text: "Сообщение", want: "Сообщ", limit: 10},
-		{name: "cut inside a two byte rune", text: "Сообщение", want: "Со", limit: 5},
-		{name: "cut inside a four byte rune", text: "a😀b", want: "a", limit: 3},
-		{name: "cut before a multibyte rune", text: "a😀b", want: "a", limit: 2},
-		{name: "non positive limit keeps the text", text: "kept", want: "kept", limit: 0},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			if got := truncateUTF8(tc.text, tc.limit); got != tc.want {
-				t.Fatalf("truncateUTF8(%q, %d) = %q, want %q", tc.text, tc.limit, got, tc.want)
-			}
-		})
-	}
-}
-
 func TestUnitFailedMessage(t *testing.T) {
 	t.Parallel()
 

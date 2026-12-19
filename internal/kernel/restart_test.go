@@ -1,0 +1,114 @@
+package kernel
+
+import (
+	"errors"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/webstudiobond/sys-monitor/internal/journal"
+	"github.com/webstudiobond/sys-monitor/internal/notify"
+)
+
+func failingEpisodes(failures int, cause error, recovery episode) []episode {
+	episodes := make([]episode, 0, failures+1)
+	for range failures {
+		episodes = append(episodes, episode{fail: cause})
+	}
+	return append(episodes, recovery)
+}
+
+func TestRunAlertsOnceWhenTheStreamKeepsFailing(t *testing.T) {
+	t.Parallel()
+
+	episodes := failingEpisodes(journal.FailureThreshold+2, errors.New("journal is sealed"),
+		episode{lines: []string{liveLine(t, 2, "recovered")}})
+
+	h := newHarness(t, newFakeSender(0))
+	h.start(t, episodes...)
+
+	alert := h.await(t)
+	if alert.Category != notify.CategoryOOM || alert.Title != "⚠ OOM Monitor: srv" ||
+		!strings.Contains(alert.Body, "failed 5 times in a row") || !strings.Contains(alert.Body, "Last error: journal is sealed") {
+		t.Fatalf("unexpected stream alert %+v", alert)
+	}
+	h.sink.awaitRecords(t, 1)
+	h.awaitSessions(t, journal.FailureThreshold+3)
+	h.expectSilence(t, 1)
+}
+
+func TestRunRecoversWhenStreamAlertCannotBeSent(t *testing.T) {
+	t.Parallel()
+
+	var logs syncedBuffer
+	episodes := failingEpisodes(journal.FailureThreshold, errors.New("journal is sealed"),
+		episode{lines: []string{liveLine(t, 2, "recovered")}})
+
+	h := newHarness(t, newFakeSender(1))
+	h.monitor.logger = capturingLogger(&logs)
+	h.start(t, episodes...)
+
+	awaitLogged(t, &logs, "kernel journal stream alert cannot be delivered")
+	h.sink.awaitRecords(t, 1)
+	h.awaitCursor(t, cursorAt(2))
+	h.expectSilence(t, 0)
+}
+
+func TestRunClearsACorruptCursorAfterRepeatedFailures(t *testing.T) {
+	t.Parallel()
+
+	var logs syncedBuffer
+	episodes := failingEpisodes(journal.FailureThreshold, errors.New("cursor is not accepted"),
+		episode{lines: []string{liveLine(t, 10, "recovered")}})
+
+	h := newHarness(t, newFakeSender(0))
+	started := h.trackStart()
+	h.monitor.logger = capturingLogger(&logs)
+	h.seed(t, "corrupt-cursor", time.Now().Add(-time.Minute))
+	h.start(t, episodes...)
+
+	h.await(t)
+	h.awaitSessions(t, journal.FailureThreshold+1)
+	for index := range journal.FailureThreshold {
+		h.assertInvocation(t, index, afterCursor+"corrupt-cursor")
+	}
+	h.assertInvocation(t, journal.FailureThreshold, sinceFlag(started()))
+	if invocations := h.journal.invocations()[journal.FailureThreshold]; strings.Contains(invocations, afterCursor) {
+		t.Fatalf("expected the corrupt cursor to be cleared on fallback, got %q", invocations)
+	}
+	awaitLogged(t, &logs, "clearing failing kernel journal cursor")
+	h.awaitCursor(t, cursorAt(10))
+}
+
+func TestRunStartsANewOutageCountAfterAStableSession(t *testing.T) {
+	t.Parallel()
+
+	var logs syncedBuffer
+	base := time.Date(2026, time.June, 1, 12, 0, 0, 0, time.UTC)
+	var ticks atomic.Int64
+	h := newHarness(t, newFakeSender(0))
+	h.monitor.clock = func() time.Time {
+		return base.Add(time.Duration(ticks.Add(1)) * journal.StableSession)
+	}
+	h.monitor.logger = capturingLogger(&logs)
+	h.start(t,
+		episode{fail: errors.New("stream ended after a stable run")},
+		episode{lines: []string{liveLine(t, 1, "stable")}},
+	)
+
+	h.sink.awaitRecords(t, 1)
+	awaitLogged(t, &logs, "attempt=1")
+	h.awaitSessions(t, 2)
+	h.expectSilence(t, 0)
+}
+
+func TestRunStopsWhileWaitingToRestart(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, newFakeSender(0))
+	h.start(t, episode{fail: errors.New("journal is sealed")})
+	h.awaitSessions(t, 2)
+
+	h.stop(t)
+}

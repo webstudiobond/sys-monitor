@@ -52,6 +52,10 @@
       "docker.service"
     ]
   },
+  "oom": {
+    "enabled": true,
+    "window": "15m"
+  },
   "channels": {
     "ntfy-ssh": {
       "type": "ntfy",
@@ -118,6 +122,10 @@
     },
     "units": {
       "channels": ["matrix-v12"],
+      "fallback": ["tg-fallback"]
+    },
+    "oom": {
+      "channels": ["matrix-ops"],
       "fallback": ["tg-fallback"]
     },
     "healthcheck": {

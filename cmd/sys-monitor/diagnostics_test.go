@@ -38,6 +38,7 @@ func TestRunConfigCmdSummarizesConfiguration(t *testing.T) {
   watched units:  none
   repeat window:  10m0s
   whitelist:      1 rule(s)
+  oom monitoring: on, window 15m0s
 `,
 		},
 		{
@@ -55,6 +56,7 @@ func TestRunConfigCmdSummarizesConfiguration(t *testing.T) {
   watched units:  none
   repeat window:  10m0s
   whitelist:      1 rule(s)
+  oom monitoring: on, window 15m0s
 `,
 		},
 	}
@@ -94,15 +96,32 @@ func TestRunConfigCmdReportsDisabledWindows(t *testing.T) {
 	settings.Audit.RepeatWindow = 0
 	settings.Disk.Mounts = []config.DiskMountConfig{{Path: "/", ThresholdPct: 85}, {Path: "/home"}}
 	settings.Units.Watch = []string{"snapshot.service", "metrics.service"}
+	settings.OOM = config.OOMConfig{Enabled: true}
 	rig := newTestRig(t, settings)
 
 	got := captureOutput(t, func(out io.Writer) error {
 		return runConfigValidateCmd(t.Context(), nil, out, io.Discard, rig.env)
 	})
 	if !strings.Contains(got, "  load cooldown:  off\n") || !strings.Contains(got, "  repeat window:  off\n") ||
+		!strings.Contains(got, "  oom monitoring: on, every kill on its own\n") ||
 		!strings.Contains(got, "  disk mounts:    / (>=85%), /home (display only)\n") ||
 		!strings.Contains(got, "  watched units:  snapshot.service, metrics.service\n") {
 		t.Fatalf("expected disabled windows, disk mounts, and watched units summary, got %q", got)
+	}
+}
+
+func TestRunConfigCmdReportsDisabledOOMMonitoring(t *testing.T) {
+	t.Parallel()
+
+	settings := testConfig()
+	settings.OOM = config.OOMConfig{}
+	rig := newTestRig(t, settings)
+
+	got := captureOutput(t, func(out io.Writer) error {
+		return runConfigValidateCmd(t.Context(), nil, out, io.Discard, rig.env)
+	})
+	if !strings.Contains(got, "  oom monitoring: off\n") {
+		t.Fatalf("expected OOM monitoring to be reported as off, got %q", got)
 	}
 }
 
@@ -439,15 +458,16 @@ func TestSilentDaemonMessage(t *testing.T) {
 	t.Parallel()
 
 	now := time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC)
-	tail := "\nSSH logins and the load average are not monitored until it is back."
 
-	never := silentDaemonMessage("srv", time.Time{}, now)
-	if never.Category != notify.CategoryHealthcheck || never.Title != "⚠ sys-monitor: srv" || never.Body != "Alert Time: 2026-03-04 05:06:07\n\nThe monitoring daemon has never reported a heartbeat."+tail {
+	never := silentDaemonMessage("srv", time.Time{}, now, true)
+	if never.Category != notify.CategoryHealthcheck || never.Title != "⚠ sys-monitor: srv" ||
+		never.Body != "Alert Time: 2026-03-04 05:06:07\n\nThe monitoring daemon has never reported a heartbeat.\nSSH logins, OOM kills, and the load average are not monitored until it is back." {
 		t.Fatalf("unexpected message %q:\n%s", never.Title, never.Body)
 	}
 
-	stale := silentDaemonMessage("srv", now.Add(-2*time.Hour), now)
-	if want := "Alert Time: 2026-03-04 05:06:07\n\nThe monitoring daemon has not reported for 2h0m0s, the last heartbeat was at 2026-03-04 03:06:07." + tail; stale.Body != want {
+	stale := silentDaemonMessage("srv", now.Add(-2*time.Hour), now, false)
+	want := "Alert Time: 2026-03-04 05:06:07\n\nThe monitoring daemon has not reported for 2h0m0s, the last heartbeat was at 2026-03-04 03:06:07.\nSSH logins and the load average are not monitored until it is back."
+	if stale.Body != want {
 		t.Fatalf("expected %q, got %q", want, stale.Body)
 	}
 }
@@ -456,9 +476,14 @@ func TestUnreadableStateMessage(t *testing.T) {
 	t.Parallel()
 
 	now := time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC)
-	msg := unreadableStateMessage("health.example.com", errors.New("corrupt json"), now)
-	want := "Alert Time: 2026-03-04 05:06:07\n\nThe monitoring daemon state cannot be read: corrupt json.\nSSH logins and the load average may not be monitored properly until it is checked."
-	if msg.Title != "⚠ sys-monitor: health.example.com" || msg.Body != want {
+	msg := unreadableStateMessage("health.example.com", errors.New("corrupt json"), now, true)
+	want := "Alert Time: 2026-03-04 05:06:07\n\nThe monitoring daemon state cannot be read: corrupt json.\nSSH logins, OOM kills, and the load average may not be monitored properly until it is checked."
+	if msg.Category != notify.CategoryHealthcheck || msg.Title != "⚠ sys-monitor: health.example.com" || msg.Body != want {
 		t.Fatalf("unexpected unreadable state message %q:\n%s", msg.Title, msg.Body)
+	}
+
+	plain := unreadableStateMessage("health.example.com", nil, now, false)
+	if want := "Alert Time: 2026-03-04 05:06:07\n\nThe monitoring daemon state cannot be read: <nil>.\nSSH logins and the load average may not be monitored properly until it is checked."; plain.Body != want {
+		t.Fatalf("expected %q, got %q", want, plain.Body)
 	}
 }

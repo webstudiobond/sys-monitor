@@ -8,18 +8,20 @@ import (
 
 	"github.com/webstudiobond/sys-monitor/internal/cmdexec"
 	"github.com/webstudiobond/sys-monitor/internal/config"
+	"github.com/webstudiobond/sys-monitor/internal/journal"
 	"github.com/webstudiobond/sys-monitor/internal/notify"
 	"github.com/webstudiobond/sys-monitor/internal/state"
 )
 
 // DefaultStatePath is where systemd keeps the state directory of the daemon.
-const DefaultStatePath = "/var/lib/sys-monitor/state.json"
+const DefaultStatePath = state.DefaultPath
 
 const (
+	sshUnitMatch         = "_SYSTEMD_UNIT=ssh.service"
+	sshdUnitMatch        = "_SYSTEMD_UNIT=sshd.service"
 	heartbeatInterval    = time.Minute
 	progressInterval     = 10 * time.Second
 	sendRetryBase        = 5 * time.Second
-	streamRetryBase      = time.Second
 	oversizedAlertWindow = time.Hour
 )
 
@@ -65,9 +67,9 @@ func newMonitor(runner cmdexec.Runner, notifier notify.Notifier, settings Settin
 		whitelist:       settings.Whitelist,
 		heartbeat:       heartbeatInterval,
 		tick:            progressInterval,
-		grace:           backlogGrace,
+		grace:           journal.BacklogGrace,
 		retryBase:       sendRetryBase,
-		streamBase:      streamRetryBase,
+		streamBase:      journal.RetryBase,
 		repeat:          settings.RepeatWindow,
 		oversizedWindow: oversizedAlertWindow,
 	}
@@ -87,12 +89,12 @@ func (m *Monitor) Run(ctx context.Context, progress func()) {
 	hasSince := !saved.SavedAt.IsZero() && saved.SavedAt.Unix() >= 0
 	resuming := saved.Cursor != "" || hasSince
 	downtime := max(started.Sub(saved.SavedAt), 0)
-	missed := newBacklog(downtime, resuming)
+	missed := journal.NewBacklog(downtime, resuming)
 	var resumeSince time.Time
 	if hasSince {
 		resumeSince = saved.SavedAt
 	}
-	var supervisor streamSupervisor
+	var supervisor journal.Supervisor
 	var lastOversized time.Time
 	cursorCleared := false
 	for ctx.Err() == nil {
@@ -100,7 +102,7 @@ func (m *Monitor) Run(ctx context.Context, progress func()) {
 		if ctx.Err() != nil {
 			return
 		}
-		if ran >= stableSession {
+		if ran >= journal.StableSession {
 			cursorCleared = false
 		}
 		alert := m.restart(ctx, &supervisor, ran, err, progress)
@@ -111,7 +113,7 @@ func (m *Monitor) Run(ctx context.Context, progress func()) {
 func (m *Monitor) recoverStream(tracker *pipeline, started, resumeSince time.Time, alert, cursorCleared bool) (time.Time, bool) {
 	if alert && tracker.seen != "" && !cursorCleared {
 		m.logger.Warn("clearing failing journal cursor and falling back to timestamp resume", "cursor", tracker.seen)
-		nextSince := fallbackSince(tracker.seenAt, started, resumeSince)
+		nextSince := journal.FallbackSince(tracker.seenAt, started, resumeSince)
 		tracker.resetCursor()
 		return nextSince, true
 	}
@@ -121,37 +123,27 @@ func (m *Monitor) recoverStream(tracker *pipeline, started, resumeSince time.Tim
 	return resumeSince, cursorCleared
 }
 
-func fallbackSince(seenAt, started, resumeSince time.Time) time.Time {
-	if !seenAt.IsZero() && seenAt.Unix() >= 0 {
-		return seenAt
-	}
-	if resumeSince.IsZero() && started.Unix() >= 0 {
-		return started
-	}
-	return resumeSince
-}
-
-func (m *Monitor) watch(ctx context.Context, tracker *pipeline, missed *backlog, started, since time.Time, lastOversized *time.Time, progress func()) (time.Duration, error) {
-	stream := openJournal(ctx, m.runner, tracker.seen, since)
-	defer stream.close()
+func (m *Monitor) watch(ctx context.Context, tracker *pipeline, missed *journal.Backlog, started, since time.Time, lastOversized *time.Time, progress func()) (time.Duration, error) {
+	stream := journal.Open(ctx, m.runner, journal.Args(tracker.seen, since, sshUnitMatch, sshdUnitMatch))
+	defer stream.Close()
 	opened := m.clock()
 	report(progress)
-	missed.arm(m.grace)
+	missed.Arm(m.grace)
 
 	ticker := time.NewTicker(m.tick)
 	defer ticker.Stop()
 
-	oversized := stream.oversized
+	oversized := stream.Oversized()
 	lastSaved := time.Now()
 	retry := m.dispatch(ctx, tracker)
 	for {
 		select {
 		case <-ctx.Done():
 			return m.clock().Sub(opened), nil
-		case current, ok := <-stream.entries:
+		case current, ok := <-stream.Entries():
 			if !ok {
-				stream.close()
-				return m.clock().Sub(opened), <-stream.exit
+				stream.Close()
+				return m.clock().Sub(opened), <-stream.Exit()
 			}
 			m.handle(tracker, missed, current, started, progress)
 			retry = m.dispatchWhenIdle(ctx, tracker, retry)
@@ -171,25 +163,25 @@ func (m *Monitor) watch(ctx context.Context, tracker *pipeline, missed *backlog,
 			}
 		case <-retry:
 			retry = m.dispatch(ctx, tracker)
-		case <-missed.deadline():
+		case <-missed.Deadline():
 			m.settle(tracker, missed)
 			retry = m.dispatchWhenIdle(ctx, tracker, retry)
 		}
 	}
 }
 
-func (m *Monitor) handle(tracker *pipeline, missed *backlog, current entry, started time.Time, progress func()) {
+func (m *Monitor) handle(tracker *pipeline, missed *journal.Backlog, current journal.Entry, started time.Time, progress func()) {
 	report(progress)
-	tracker.observe(current.cursor, current.at)
-	if missed.collecting {
-		if current.at.After(started) {
+	tracker.observe(current.Cursor, current.At)
+	if missed.Collecting() {
+		if current.At.After(started) {
 			m.settle(tracker, missed)
 		} else {
-			missed.arm(m.grace)
+			missed.Arm(m.grace)
 		}
 	}
 
-	detected, ok := parseLogin(current.message)
+	detected, ok := parseLogin(current.Message)
 	if !ok {
 		tracker.skip()
 		return
@@ -198,28 +190,29 @@ func (m *Monitor) handle(tracker *pipeline, missed *backlog, current entry, star
 		tracker.skip()
 		return
 	}
-	if missed.collecting {
-		tracker.deferLogin(&missedLogin{current: &detected, at: current.at, identity: detected.identity()}, time.Now())
+	if missed.Collecting() {
+		tracker.deferLogin(&missedLogin{current: &detected, at: current.At, identity: detected.identity()}, time.Now())
 		return
 	}
-	tracker.takeLogin(&detected, current.at, time.Now())
+	tracker.takeLogin(&detected, current.At, time.Now())
 }
 
 func (m *Monitor) handleOversized(ctx context.Context, lastAlert *time.Time, size int64) {
-	m.logger.Warn("skipping oversized SSH journal record", "bytes", size, "limit", journalLineLimit)
+	m.logger.Warn("skipping oversized SSH journal record", "bytes", size, "limit", journal.LineLimit)
 	now := time.Now()
 	if !lastAlert.IsZero() && now.Sub(*lastAlert) < m.oversizedWindow {
 		return
 	}
 	*lastAlert = now
-	if err := m.sender.Send(ctx, oversizedMessage(m.server, size, journalLineLimit, now)); err != nil {
+	if err := m.sender.Send(ctx, oversizedMessage(m.server, size, journal.LineLimit, now)); err != nil {
 		m.logger.Error("oversized journal alert cannot be delivered", "error", err)
 	}
 }
 
-func (m *Monitor) settle(tracker *pipeline, missed *backlog) {
-	missed.close()
-	tracker.settle(missed.downtime, time.Now())
+func (m *Monitor) settle(tracker *pipeline, missed *journal.Backlog) {
+	downtime := missed.Downtime()
+	missed.Close()
+	tracker.settle(downtime, time.Now())
 }
 
 func (m *Monitor) dispatch(ctx context.Context, tracker *pipeline) <-chan time.Time {
@@ -243,12 +236,12 @@ func (m *Monitor) dispatchWhenIdle(ctx context.Context, tracker *pipeline, retry
 	return m.dispatch(ctx, tracker)
 }
 
-func (m *Monitor) restart(ctx context.Context, supervisor *streamSupervisor, ran time.Duration, cause error, progress func()) bool {
-	delay, alert := supervisor.ended(ran, m.streamBase)
-	m.logger.Warn("SSH journal stream ended, restarting", "attempt", supervisor.failures, "delay", delay, "error", cause)
+func (m *Monitor) restart(ctx context.Context, supervisor *journal.Supervisor, ran time.Duration, cause error, progress func()) bool {
+	delay, failures, alert := supervisor.Ended(ran, m.streamBase)
+	m.logger.Warn("SSH journal stream ended, restarting", "attempt", failures, "delay", delay, "error", cause)
 	report(progress)
 	if alert {
-		m.selfAlert(ctx, supervisor.failures, cause)
+		m.selfAlert(ctx, failures, cause)
 	}
 
 	timer := time.NewTimer(delay)

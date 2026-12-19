@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,7 +19,9 @@ import (
 	"github.com/webstudiobond/sys-monitor/internal/audit"
 	"github.com/webstudiobond/sys-monitor/internal/cmdexec"
 	"github.com/webstudiobond/sys-monitor/internal/config"
+	"github.com/webstudiobond/sys-monitor/internal/kernel"
 	"github.com/webstudiobond/sys-monitor/internal/notify"
+	"github.com/webstudiobond/sys-monitor/internal/oom"
 	"github.com/webstudiobond/sys-monitor/internal/state"
 )
 
@@ -46,6 +50,7 @@ func testConfig() *config.Config {
 			Mounts:            []config.DiskMountConfig{{Path: "/"}},
 		},
 		Audit: config.AuditConfig{RepeatWindow: 10 * time.Minute, Whitelist: []config.WhitelistRule{{User: "deploy"}}},
+		OOM:   config.OOMConfig{Enabled: true, Window: 15 * time.Minute},
 		Channels: []config.ChannelConfig{
 			{
 				Name: "ntfy-main",
@@ -163,6 +168,46 @@ func (a *fakeAuditRun) Run(ctx context.Context, progress func()) {
 	<-ctx.Done()
 }
 
+type fakeKernelRun struct {
+	started  chan struct{}
+	notifier notify.Notifier
+	settings kernel.Settings
+	sink     oom.Settings
+	progress bool
+}
+
+func (k *fakeKernelRun) Run(ctx context.Context, progress func()) {
+	if k.progress {
+		progress()
+	}
+	close(k.started)
+	<-ctx.Done()
+}
+
+type streamRunner struct {
+	lines []string
+}
+
+func (r *streamRunner) Run(ctx context.Context, spec *cmdexec.Spec) error {
+	for _, line := range r.lines {
+		if _, err := fmt.Fprintln(spec.Stdout, line); err != nil {
+			return err
+		}
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (r *streamRunner) Output(context.Context, *cmdexec.Spec) ([]byte, error) {
+	return nil, errors.New("the kernel monitor never captures journal output")
+}
+
+func journalJSON(t *testing.T, cursor string, at time.Time, message string) string {
+	t.Helper()
+
+	return `{"__CURSOR":` + strconv.Quote(cursor) + `,"__REALTIME_TIMESTAMP":"` + strconv.FormatInt(at.UnixMicro(), 10) + `","MESSAGE":` + strconv.Quote(message) + `}`
+}
+
 type loadedUnitsRunner struct{}
 
 func (loadedUnitsRunner) Run(context.Context, *cmdexec.Spec) error {
@@ -269,6 +314,7 @@ type testRig struct {
 	disk   *fakeDiskProbe
 	units  *fakeUnitProbe
 	audit  *fakeAuditRun
+	kernel *fakeKernelRun
 	notify *notifyRecorder
 	sender *recordingSender
 }
@@ -281,6 +327,7 @@ func newTestRig(t *testing.T, settings *config.Config) *testRig {
 		disk:   &fakeDiskProbe{interval: 5 * time.Millisecond},
 		units:  &fakeUnitProbe{interval: 5 * time.Millisecond},
 		audit:  &fakeAuditRun{started: make(chan struct{}), progress: true},
+		kernel: &fakeKernelRun{started: make(chan struct{}), progress: true},
 		notify: newNotifyRecorder(),
 		sender: newRecordingSender(),
 	}
@@ -301,6 +348,12 @@ func newTestRig(t *testing.T, settings *config.Config) *testRig {
 			rig.audit.notifier = notifier
 			rig.audit.settings = current
 			return rig.audit
+		},
+		newKernel: func(_ cmdexec.Runner, notifier notify.Notifier, current kernel.Settings, sink oom.Settings) kernelRun {
+			rig.kernel.notifier = notifier
+			rig.kernel.settings = current
+			rig.kernel.sink = sink
+			return rig.kernel
 		},
 		newLoad: func(_ cmdexec.Runner, current config.LoadConfig, diskPaths []string, server string) loadProbe {
 			rig.load.settings = current

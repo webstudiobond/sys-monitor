@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/webstudiobond/sys-monitor/internal/config"
+	"github.com/webstudiobond/sys-monitor/internal/journal"
 )
 
 func liveLogin(t *testing.T, index int, user, host, seed string) string {
@@ -23,8 +24,8 @@ func TestNewMonitorUsesDefaultStateDirectory(t *testing.T) {
 	t.Parallel()
 
 	monitor := NewMonitor(nil, nil, Settings{})
-	if monitor.path != DefaultStatePath || monitor.grace != backlogGrace || monitor.retryBase != sendRetryBase ||
-		monitor.streamBase != streamRetryBase || monitor.heartbeat != heartbeatInterval || monitor.tick != progressInterval ||
+	if monitor.path != DefaultStatePath || monitor.grace != journal.BacklogGrace || monitor.retryBase != sendRetryBase ||
+		monitor.streamBase != journal.RetryBase || monitor.heartbeat != heartbeatInterval || monitor.tick != progressInterval ||
 		monitor.oversizedWindow != oversizedAlertWindow {
 		t.Fatalf("unexpected monitor defaults: %+v", monitor)
 	}
@@ -297,8 +298,8 @@ func TestRunAlertsOnceWhenTheStreamKeepsFailing(t *testing.T) {
 	t.Parallel()
 
 	cause := errors.New("journal is sealed")
-	episodes := make([]journalEpisode, 0, streamFailureThreshold+3)
-	for range streamFailureThreshold + 2 {
+	episodes := make([]journalEpisode, 0, journal.FailureThreshold+3)
+	for range journal.FailureThreshold + 2 {
 		episodes = append(episodes, journalEpisode{fail: cause})
 	}
 	episodes = append(episodes, journalEpisode{lines: []string{liveLogin(t, 2, "root", strangerAddress, "laptop")}})
@@ -314,8 +315,8 @@ func TestRunAlertsOnceWhenTheStreamKeepsFailing(t *testing.T) {
 		t.Fatalf("expected the stream to recover and report the login, got %q", message.Body)
 	}
 	h.expectSilence(t)
-	if got := len(h.journal.invocations()); got != streamFailureThreshold+3 {
-		t.Fatalf("expected %d journal sessions, got %d", streamFailureThreshold+3, got)
+	if got := len(h.journal.invocations()); got != journal.FailureThreshold+3 {
+		t.Fatalf("expected %d journal sessions, got %d", journal.FailureThreshold+3, got)
 	}
 }
 
@@ -323,8 +324,8 @@ func TestRunRecoversWhenStreamAlertCannotBeSent(t *testing.T) {
 	t.Parallel()
 
 	var logs syncedBuffer
-	episodes := make([]journalEpisode, 0, streamFailureThreshold+1)
-	for range streamFailureThreshold {
+	episodes := make([]journalEpisode, 0, journal.FailureThreshold+1)
+	for range journal.FailureThreshold {
 		episodes = append(episodes, journalEpisode{fail: errors.New("journal is sealed")})
 	}
 	episodes = append(episodes, journalEpisode{lines: []string{liveLogin(t, 2, "root", strangerAddress, "laptop")}})
@@ -428,7 +429,7 @@ func TestRunAlertsAndContinuesOnOversizedJournalRecord(t *testing.T) {
 	t.Parallel()
 
 	var logs syncedBuffer
-	huge := strings.Repeat("a", journalLineLimit+512)
+	huge := strings.Repeat("a", journal.LineLimit+512)
 	lines := []string{
 		journalLine(t, cursorAt(2), time.Now().Add(time.Hour), huge),
 		journalLine(t, cursorAt(3), time.Now().Add(time.Hour), huge),
@@ -468,7 +469,7 @@ func TestRunContinuesWhenOversizedAlertCannotBeSent(t *testing.T) {
 	t.Parallel()
 
 	var logs syncedBuffer
-	huge := strings.Repeat("a", journalLineLimit+512)
+	huge := strings.Repeat("a", journal.LineLimit+512)
 	lines := []string{
 		journalLine(t, cursorAt(2), time.Now().Add(time.Hour), huge),
 		journalLine(t, cursorAt(3), time.Now().Add(time.Hour), "Failed password for root from 203.0.113.9 port 1 ssh2"),
@@ -658,8 +659,8 @@ func TestRunRecoversFromCorruptedCursor(t *testing.T) {
 	missedAt := time.Date(2026, 6, 1, 11, 58, 0, 0, time.UTC)
 	cause := errors.New("failed to seek to cursor")
 
-	episodes := make([]journalEpisode, 0, streamFailureThreshold+1)
-	for range streamFailureThreshold {
+	episodes := make([]journalEpisode, 0, journal.FailureThreshold+1)
+	for range journal.FailureThreshold {
 		episodes = append(episodes, journalEpisode{fail: cause})
 	}
 	episodes = append(episodes, journalEpisode{
@@ -679,48 +680,16 @@ func TestRunRecoversFromCorruptedCursor(t *testing.T) {
 		t.Fatalf("expected stream alert and recovered login, got:\n%s", combined)
 	}
 
-	h.awaitSessions(t, streamFailureThreshold+1)
-	for index := range streamFailureThreshold {
+	h.awaitSessions(t, journal.FailureThreshold+1)
+	for index := range journal.FailureThreshold {
 		h.assertInvocation(t, index, afterCursorFlag+"corrupt-cursor")
 	}
-	h.assertInvocation(t, streamFailureThreshold, sinceFlag(savedAt))
-	if strings.Contains(h.journal.invocations()[streamFailureThreshold], afterCursorFlag) {
-		t.Fatalf("expected corrupted cursor to be cleared on fallback, got %q", h.journal.invocations()[streamFailureThreshold])
+	h.assertInvocation(t, journal.FailureThreshold, sinceFlag(savedAt))
+	if strings.Contains(h.journal.invocations()[journal.FailureThreshold], afterCursorFlag) {
+		t.Fatalf("expected corrupted cursor to be cleared on fallback, got %q", h.journal.invocations()[journal.FailureThreshold])
 	}
 	assertLogged(t, &logs, "clearing failing journal cursor")
 	h.awaitCursor(t, cursorAt(10))
-}
-
-func TestFallbackSince(t *testing.T) {
-	t.Parallel()
-
-	seen := time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC)
-	started := seen.Add(time.Hour)
-	saved := seen.Add(-time.Hour)
-
-	tests := []struct {
-		seenAt      time.Time
-		started     time.Time
-		resumeSince time.Time
-		want        time.Time
-		name        string
-	}{
-		{seenAt: seen, started: started, resumeSince: saved, want: seen, name: "last seen entry"},
-		{started: started, want: started, name: "daemon start without a saved position"},
-		{started: started, resumeSince: saved, want: saved, name: "saved position"},
-		{seenAt: time.Unix(-1, 0), started: started, resumeSince: saved, want: saved, name: "entry before the epoch"},
-		{seenAt: time.Unix(-1, 0), started: time.Unix(-1, 0), name: "clock before the epoch"},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			if got := fallbackSince(tc.seenAt, tc.started, tc.resumeSince); !got.Equal(tc.want) {
-				t.Fatalf("expected %s, got %s", tc.want, got)
-			}
-		})
-	}
 }
 
 func TestRunRetriesPersistAfterTemporaryStateFailure(t *testing.T) {
@@ -782,7 +751,7 @@ func TestRunResetsCursorClearAfterStableSession(t *testing.T) {
 
 	h := newHarness(t, Settings{ServerName: "stable.example.org"}, newFakeSender(0))
 	h.monitor.clock = func() time.Time {
-		return base.Add(time.Duration(ticks.Add(1)) * stableSession)
+		return base.Add(time.Duration(ticks.Add(1)) * journal.StableSession)
 	}
 	h.start(t, episodes...)
 

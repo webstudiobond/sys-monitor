@@ -190,7 +190,7 @@ func TestSdNotifyPropagatesDialFailure(t *testing.T) {
 	}
 }
 
-func TestLivenessNeedsFreshProofFromBothMonitors(t *testing.T) {
+func TestLivenessNeedsFreshProofFromEveryMonitor(t *testing.T) {
 	t.Parallel()
 
 	now := time.Now()
@@ -213,6 +213,22 @@ func TestLivenessNeedsFreshProofFromBothMonitors(t *testing.T) {
 	half.touchLoad()
 	if half.healthy(time.Now(), time.Minute) {
 		t.Fatal("expected one silent monitor to hold the watchdog back")
+	}
+
+	var tracked liveness
+	tracked.touchLoad()
+	tracked.touchAudit()
+	tracked.requireKernel()
+	if tracked.healthy(time.Now(), time.Minute) {
+		t.Fatal("expected a silent kernel stream to hold the watchdog back once it is required")
+	}
+	tracked.touchKernel()
+	if !tracked.healthy(time.Now(), time.Minute) {
+		t.Fatal("expected a fresh kernel stream to count as alive")
+	}
+	tracked.kernel.Store(0)
+	if tracked.healthy(time.Now(), time.Minute) {
+		t.Fatal("expected a required kernel stream that never reported to count as silent")
 	}
 }
 

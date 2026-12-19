@@ -9,11 +9,11 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/webstudiobond/sys-monitor/internal/cmdexec"
 	"github.com/webstudiobond/sys-monitor/internal/config"
 	"github.com/webstudiobond/sys-monitor/internal/notify"
+	"github.com/webstudiobond/sys-monitor/internal/printable"
 	"github.com/webstudiobond/sys-monitor/internal/state"
 )
 
@@ -295,7 +295,7 @@ func sanitizeUnitLogs(output []byte) string {
 		if strings.TrimSpace(trimmed) == "" {
 			continue
 		}
-		clean := truncateUTF8(printableText(trimmed), lineLimit)
+		clean := printable.Clip(trimmed, lineLimit)
 		if body.Len() > 0 {
 			if body.Len()+1+len(clean) > maxUnitLogBytes {
 				break
@@ -307,36 +307,25 @@ func sanitizeUnitLogs(output []byte) string {
 	return body.String()
 }
 
-func truncateUTF8(text string, limit int) string {
-	if limit <= 0 || len(text) <= limit {
-		return text
-	}
-	end := limit
-	for end > 0 && !utf8.RuneStart(text[end]) {
-		end--
-	}
-	return text[:end]
-}
-
 func unitFailedMessage(server string, status *unitStatus, logs string, now time.Time) notify.Message {
-	stateText := printableText(status.activeState)
+	stateText := printable.Text(status.activeState)
 	if status.subState != "" {
-		stateText += " (" + printableText(status.subState) + ")"
+		stateText += " (" + printable.Text(status.subState) + ")"
 	}
 
-	resultText := printableText(status.result)
+	resultText := printable.Text(status.result)
 	if resultText == "" {
 		resultText = "unknown"
 	}
 	if status.execMainStatus != "" && status.execMainStatus != "0" {
-		resultText += ", exit code " + printableText(status.execMainStatus)
+		resultText += ", exit code " + printable.Text(status.execMainStatus)
 	}
 
 	var body strings.Builder
 	fmt.Fprintf(&body, "Time: %s\nUnit: %s\nState: %s\nResult: %s",
-		now.Format(time.DateTime), printableText(status.unit), stateText, resultText)
+		now.Format(time.DateTime), printable.Text(status.unit), stateText, resultText)
 	if status.stateChangeTimestamp != "" {
-		fmt.Fprintf(&body, "\nFailed At: %s", printableText(status.stateChangeTimestamp))
+		fmt.Fprintf(&body, "\nFailed At: %s", printable.Text(status.stateChangeTimestamp))
 	}
 	if logs != "" {
 		body.WriteString("\n\nRecent Logs:\n")
