@@ -377,11 +377,13 @@ func (r *fakeRunner) Output(_ context.Context, spec *cmdexec.Spec) ([]byte, erro
 }
 
 type recordedNotifier struct {
-	err  error
-	msgs []notify.Message
+	err   error
+	msgs  []notify.Message
+	calls int
 }
 
 func (r *recordedNotifier) Send(_ context.Context, msg notify.Message) error {
+	r.calls++
 	if r.err != nil {
 		return r.err
 	}

@@ -19,10 +19,14 @@ const (
 	maxDiskMounts             = 8
 	minDiskThresholdPct       = 1
 	maxDiskThresholdPct       = 99
+	defaultReadOnlyInterval   = 30 * time.Second
+	minReadOnlyInterval       = 10 * time.Second
+	maxReadOnlyInterval       = time.Hour
 )
 
 type fileDisk struct {
 	EscalationStepPct *int            `json:"escalation_step_pct"`
+	ReadOnly          *fileReadOnly   `json:"read_only"`
 	CheckInterval     string          `json:"check_interval"`
 	Cooldown          string          `json:"cooldown"`
 	Mounts            []fileDiskMount `json:"mounts"`
@@ -32,6 +36,12 @@ type fileDiskMount struct {
 	ThresholdPct      *int   `json:"threshold_pct"`
 	InodeThresholdPct *int   `json:"inode_threshold_pct"`
 	Path              string `json:"path"`
+	ReadOnly          bool   `json:"read_only"`
+}
+
+type fileReadOnly struct {
+	Enabled       *bool  `json:"enabled"`
+	CheckInterval string `json:"check_interval"`
 }
 
 func buildDisk(raw *fileDisk) (DiskConfig, error) {
@@ -41,6 +51,7 @@ func buildDisk(raw *fileDisk) (DiskConfig, error) {
 			Cooldown:          defaultDiskCooldown,
 			EscalationStepPct: defaultDiskEscalationStep,
 			Mounts:            []DiskMountConfig{{Path: "/"}},
+			ReadOnly:          ReadOnlyConfig{Enabled: true, CheckInterval: defaultReadOnlyInterval},
 		}, nil
 	}
 
@@ -60,12 +71,17 @@ func buildDisk(raw *fileDisk) (DiskConfig, error) {
 	if err != nil {
 		return DiskConfig{}, err
 	}
+	readOnly, err := parseDiskReadOnly(raw.ReadOnly)
+	if err != nil {
+		return DiskConfig{}, err
+	}
 
 	return DiskConfig{
 		Mounts:            mounts,
 		CheckInterval:     interval,
 		Cooldown:          cooldown,
 		EscalationStepPct: step,
+		ReadOnly:          readOnly,
 	}, nil
 }
 
@@ -135,9 +151,33 @@ func parseDiskMounts(raw []fileDiskMount) ([]DiskMountConfig, error) {
 		if err != nil {
 			return nil, fmt.Errorf("disk.mounts[%d].%w", i, err)
 		}
-		mounts = append(mounts, DiskMountConfig{Path: mountPath, ThresholdPct: thresholdPct, InodeThresholdPct: inodeThresholdPct})
+		mounts = append(mounts, DiskMountConfig{
+			Path:              mountPath,
+			ThresholdPct:      thresholdPct,
+			InodeThresholdPct: inodeThresholdPct,
+			ReadOnly:          entry.ReadOnly,
+		})
 	}
 	return mounts, nil
+}
+
+func parseDiskReadOnly(raw *fileReadOnly) (ReadOnlyConfig, error) {
+	if raw == nil {
+		return ReadOnlyConfig{Enabled: true, CheckInterval: defaultReadOnlyInterval}, nil
+	}
+
+	interval := defaultReadOnlyInterval
+	if raw.CheckInterval != "" {
+		parsed, err := time.ParseDuration(raw.CheckInterval)
+		if err != nil {
+			return ReadOnlyConfig{}, fmt.Errorf("disk.read_only.check_interval: %w", err)
+		}
+		if parsed < minReadOnlyInterval || parsed > maxReadOnlyInterval {
+			return ReadOnlyConfig{}, fmt.Errorf("disk.read_only.check_interval must be between %s and %s", minReadOnlyInterval, maxReadOnlyInterval)
+		}
+		interval = parsed
+	}
+	return ReadOnlyConfig{Enabled: raw.Enabled == nil || *raw.Enabled, CheckInterval: interval}, nil
 }
 
 func parseDiskThreshold(raw *int, field string) (int, error) {

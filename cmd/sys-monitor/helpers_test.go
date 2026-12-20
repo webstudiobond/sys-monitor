@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -48,6 +49,7 @@ func testConfig() *config.Config {
 			Cooldown:          6 * time.Hour,
 			EscalationStepPct: 5,
 			Mounts:            []config.DiskMountConfig{{Path: "/"}},
+			ReadOnly:          config.ReadOnlyConfig{Enabled: true, CheckInterval: 30 * time.Second},
 		},
 		Audit:  config.AuditConfig{RepeatWindow: 10 * time.Minute, Whitelist: []config.WhitelistRule{{User: "deploy"}}},
 		OOM:    config.OOMConfig{Enabled: true, Window: 15 * time.Minute},
@@ -100,6 +102,34 @@ type fakeUnitProbe struct {
 	checks     atomic.Int32
 	alertOn    bool
 	hasWatches bool
+}
+
+type fakeModeProbe struct {
+	server    string
+	statePath string
+	settings  config.DiskConfig
+	interval  time.Duration
+	checks    atomic.Int32
+	alertOn   bool
+	active    bool
+}
+
+func (p *fakeModeProbe) Interval() time.Duration {
+	return p.interval
+}
+
+func (p *fakeModeProbe) Active() bool {
+	return p.active
+}
+
+func (p *fakeModeProbe) Check(ctx context.Context, notifier notify.Notifier, _ time.Time) {
+	p.checks.Add(1)
+	if !p.alertOn || notifier == nil {
+		return
+	}
+	if err := notifier.Send(ctx, notify.Message{Category: notify.CategoryStorage, Title: "🔒 Read-Only Filesystem: " + p.server, Body: "Mount: /srv/backup"}); err != nil {
+		return
+	}
 }
 
 func (p *fakeUnitProbe) Interval() time.Duration {
@@ -344,6 +374,7 @@ type testRig struct {
 	load   *fakeLoadProbe
 	disk   *fakeDiskProbe
 	units  *fakeUnitProbe
+	modes  *fakeModeProbe
 	audit  *fakeAuditRun
 	kernel *fakeKernelRun
 	reboot *fakeRebootRun
@@ -358,6 +389,7 @@ func newTestRig(t *testing.T, settings *config.Config) *testRig {
 		load:   &fakeLoadProbe{interval: 5 * time.Millisecond},
 		disk:   &fakeDiskProbe{interval: 5 * time.Millisecond},
 		units:  &fakeUnitProbe{interval: 5 * time.Millisecond},
+		modes:  &fakeModeProbe{interval: 5 * time.Millisecond},
 		audit:  &fakeAuditRun{started: make(chan struct{}), progress: true},
 		kernel: &fakeKernelRun{started: make(chan struct{}), progress: true},
 		notify: newNotifyRecorder(),
@@ -369,6 +401,12 @@ func newTestRig(t *testing.T, settings *config.Config) *testRig {
 			return settings, nil
 		},
 		validateMounts: func([]string) error {
+			return nil
+		},
+		hiddenMounts: func([]string) ([]string, error) {
+			return nil, nil
+		},
+		maskedMounts: func([]string) []string {
 			return nil
 		},
 		validateUnits: func(context.Context, []string) error {
@@ -416,6 +454,19 @@ func newTestRig(t *testing.T, settings *config.Config) *testRig {
 			rig.units.statePath = statePath
 			rig.units.hasWatches = len(current.Watch) > 0
 			return rig.units
+		},
+		newModes: func(current config.DiskConfig, server, statePath string) modeProbe {
+			rig.modes.settings = current
+			rig.modes.server = server
+			rig.modes.statePath = statePath
+			for _, mount := range current.Mounts {
+				if !mount.ReadOnly {
+					rig.modes.active = true
+					break
+				}
+			}
+			rig.modes.active = rig.modes.active && current.ReadOnly.Enabled
+			return rig.modes
 		},
 		notify:       rig.notify.notify,
 		now:          time.Now,
@@ -516,6 +567,37 @@ func assertSystemdHandshake(t *testing.T, rig *testRig, stop func(*testing.T)) {
 	if got, want := rig.notify.recorded(), []string{"READY=1", "STOPPING=1"}; !slices.Equal(got, want) {
 		t.Fatalf("expected %v, got %v", want, got)
 	}
+}
+
+func captureLogs(t *testing.T) *syncedBuffer {
+	t.Helper()
+
+	logs := &syncedBuffer{}
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+	t.Cleanup(func() {
+		slog.SetDefault(previous)
+	})
+	return logs
+}
+
+type syncedBuffer struct {
+	buf bytes.Buffer
+	mu  sync.Mutex
+}
+
+func (b *syncedBuffer) Write(data []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.Write(data)
+}
+
+func (b *syncedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.String()
 }
 
 type brokenWriter struct{}

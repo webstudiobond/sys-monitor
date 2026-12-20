@@ -1,6 +1,6 @@
 # sys-monitor
 
-Single-binary monitor for Debian-based systems running systemd. Reports accepted SSH logins, high load, low disk space and inodes, failed units, OOM kills, storage and filesystem errors, and host reboots to Telegram, Matrix, and ntfy.
+Single-binary monitor for Debian-based systems running systemd. Reports accepted SSH logins, high load, low disk space and inodes, failed units, OOM kills, storage and filesystem errors, filesystems remounted read-only, and host reboots to Telegram, Matrix, and ntfy.
 
 Opens no ports. Executes two binaries, `journalctl` and `systemctl`, by absolute path.
 
@@ -14,7 +14,7 @@ Opens no ports. Executes two binaries, `journalctl` and `systemctl`, by absolute
 | `units` | A watched unit enters `failed`; once per failed invocation, with the last 10 journal lines |
 | `oom` | The kernel out-of-memory killer kills a process. The first kill after a quiet period is reported in detail; kills that follow within `oom.window` are condensed into one summary |
 | `reboot` | The host booted again. Every change of the kernel boot ID is reported once, with the boot time, uptime, and the last heartbeat of the previous boot |
-| `storage` | The kernel logs a storage or filesystem error: block I/O errors, ext4 errors and remounts to read-only, journal (JBD2) failures, or a critical device-mapper error. Errors are counted per device and error class and reported in bursts |
+| `storage` | The kernel logs a storage or filesystem error: block I/O errors, ext4 errors and remounts to read-only, journal (JBD2) failures, or a critical device-mapper error; or a configured mount turns read-only. Kernel errors are counted per device and error class and reported in bursts; a read-only filesystem is reported once per transition |
 | `healthcheck` | The daemon heartbeat is over 5 minutes old or its state is unreadable; checked hourly by timer |
 
 The `load` alert carries a one-second sample: CPU, memory, swap, disk and network throughput, filesystem usage, PSI, and the top five processes. Repeated `load` alerts back off from `cooldown` to 15 minutes.
@@ -27,6 +27,8 @@ The `storage` alert covers block I/O errors, ext4 errors, journal (JBD2) failure
 
 After a restart, logins accepted during downtime are replayed from the saved journal cursor, condensed into a single summary if more than 20 occurred or downtime exceeded 10 minutes. OOM kills from the downtime are replayed the same way from the saved kernel journal cursor: the first in detail, the rest as one summary. Storage errors from the downtime are replayed into one report that quotes the downtime. The first start follows the live kernel journal and reports nothing from before it.
 
+A configured mount that turns read-only is reported under the title `Read-Only Filesystem` with its filesystem type, device, and superblock options. The daemon reads the superblock options from `/proc/self/mountinfo`, so it is unaffected by the per-mount `ro` flag that the systemd sandbox sets. A filesystem that is already read-only when it is first seen, including after a daemon restart, is reported once as well; a filesystem whose read-only state was saved before a restart stays quiet. The mount is watched again only after it has turned writable, which is logged without a notification. An alert that cannot be delivered is retried from its check interval up to every 5 minutes. This covers `ext4` and `btrfs`: `xfs` shuts down on fatal errors instead of remounting read-only, which the kernel journal monitor reports.
+
 ## Security
 
 - Zero third-party Go dependencies; static binary (`CGO_ENABLED=0`) installed mode `0550` (`root:sys-monitor`), with `/etc/sys-monitor` and `/var/lib/sys-monitor` mode `0700` and `state.json` mode `0600`.
@@ -35,7 +37,7 @@ After a restart, logins accepted during downtime are replayed from the saved jou
 - Channel endpoints require HTTPS with TLS 1.3 and refuse redirects. Plain HTTP is allowed for loopback only, or anywhere with `allow_insecure_http`.
 - Tokens are redacted from errors before they reach the log. Message bodies are HTML-escaped for Telegram and Matrix. Non-printable bytes in process names, kernel messages, and journal excerpts are escaped; excerpts are capped at 10 lines and 1.5 KB. Kernel messages quoted in `storage` alerts are escaped and cut to 240 bytes, and a device name is read from `/sys/block` only for `dm-<number>` devices.
 - The systemd watchdog is pinged only while the load, SSH, and kernel journal monitors are progressing; the kernel journal monitor is required while OOM or storage monitoring is on, so systemd restarts a stalled daemon.
-- State (journal cursors, heartbeat, reported failures, boot ID) is capped at 64 KiB, written atomically, and survives restarts.
+- State (journal cursors, heartbeat, reported failures, reported read-only mounts, boot ID) is capped at 64 KiB, written atomically, and survives restarts.
 
 ## Install
 
@@ -63,10 +65,12 @@ The package installs no config. Create `/etc/sys-monitor/config.json` for your h
 | `load.cooldown` | `1m` | Minimum interval between load alerts. Doubles on consecutive alerts, up to 15 minutes. |
 | `audit.repeat_window` | `0s` | Window during which duplicate alerts for the same user, source IP, and key are suppressed. `0s` disables suppression. |
 | `audit.whitelist[]` | `[]` | Accepted logins that are never reported. Each rule requires at least one of `ip` (list of addresses or CIDRs) or `fingerprint` (list of `SHA256:…` digests), with an optional `user`. A login matches when the user, any listed IP, and any listed fingerprint match. Empty means every accepted login triggers an alert. |
-| `disk.mounts[]` | `/` | Mounts reported in the load alert with used space and inodes (up to 8). Each entry takes `path`, an optional `threshold_pct` (1–99) for used space, and an optional `inode_threshold_pct` (1–99) for used inodes; either enables alerts. On filesystems that report no inode count, `inode_threshold_pct` is ignored and `config validate` prints a warning. |
+| `disk.mounts[]` | `/` | Mounts reported in the load alert with used space and inodes (up to 8). Each entry takes `path`, an optional `threshold_pct` (1–99) for used space, and an optional `inode_threshold_pct` (1–99) for used inodes; either enables alerts. A mount that is read-only by design takes `"read_only": true` and is left out of the read-only remount alerts. On filesystems that report no inode count, `inode_threshold_pct` is ignored and `config validate` prints a warning. |
 | `disk.check_interval` | `5m` | How often mount usage is measured. Minimum `1m`. |
 | `disk.cooldown` | `6h` | Re-alert interval while a mount stays above its threshold. |
 | `disk.escalation_step_pct` | `5` | Percentage-point increase since the last alert that triggers a re-alert before cooldown expires. |
+| `disk.read_only.enabled` | `true` | Reports a configured mount whose filesystem turned read-only. |
+| `disk.read_only.check_interval` | `30s` | How often the superblock of every configured mount is inspected. `10s`–`1h`. |
 | `units.watch` | off | systemd units polled for the `failed` state. Up to 32 names; omit the `units` block to disable unit monitoring. |
 | `units.check_interval` | `1m` | How often watched units are polled. Minimum `15s`. |
 | `oom.enabled` | `true` | Reports processes killed by the kernel out-of-memory killer. |
@@ -78,7 +82,7 @@ The package installs no config. Create `/etc/sys-monitor/config.json` for your h
 
 Each `user` may appear in one whitelist rule only: list every network and key of that account in that rule. Rules without `user` may repeat. Every list takes 1–16 values, and the whole whitelist takes up to 512 `ip` and `fingerprint` values. A `/0` prefix is rejected because it would whitelist every address. A rule that sets both lists accepts any of its keys from any of its networks.
 
-Mounts outside systemd-masked paths (`/`, `/var`, `/srv`, `/mnt/...`) work out of the box as long as `sys-monitor` can traverse their parent directories. Mounts under paths hidden by `ProtectHome=yes` (`/home`, `/root`, `/run/user`) or `PrivateTmp=yes` (`/tmp`, `/var/tmp`) require a systemd drop-in; otherwise the daemon measures systemd's placeholder `tmpfs`. For `/home`, keeping `/root` and `/run/user` hidden:
+Mounts outside systemd-masked paths (`/`, `/var`, `/srv`, `/mnt/...`) work out of the box as long as `sys-monitor` can traverse their parent directories. Mounts under paths hidden by `ProtectHome=yes` (`/home`, `/root`, `/run/user`) or `PrivateTmp=yes` (`/tmp`, `/var/tmp`) require a systemd drop-in; otherwise the daemon sees systemd's placeholder `tmpfs` in their place. It then leaves such a mount out of the load report and out of every alert, logs an error at start, and sends one `healthcheck` alert naming the mounts; `config validate` warns about every mount under such a path, since it runs outside the sandbox and cannot tell whether a drop-in exists. For `/home`, keeping `/root` and `/run/user` hidden:
 
 ```sh
 sudo install -d -m 0700 /etc/systemd/system/sys-monitor.service.d
@@ -133,7 +137,7 @@ sudo sys-monitor config validate
 sudo sys-monitor test-notify
 ```
 
-`config validate` checks the config, the configured mount points, and the watched units, and warns on stderr when an `inode_threshold_pct` is set on a filesystem that reports no inode count. `test-notify` sends a sample load report to every channel.
+`config validate` checks the config, the configured mount points, and the watched units, and warns on stderr when an `inode_threshold_pct` is set on a filesystem that reports no inode count or when a mount lies under a path hidden by the systemd sandbox. `test-notify` sends a sample load report to every channel.
 
 ## Activation
 

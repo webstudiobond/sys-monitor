@@ -31,15 +31,17 @@ var (
 // State is the durable position of monitors: Cursor points at the last fully handled SSH journal
 // entry, KernelCursor at the last fully handled kernel journal entry, SavedAt records when the
 // daemon last wrote state, FailedUnits tracks reported failure keys for watched units across
-// restarts, BootID names the last boot whose change was reported, and StoppedAt records a clean
-// daemon stop that no later start has cleared.
+// restarts, ReadOnlyMounts lists the mounts whose read-only state was reported and that have not
+// turned writable again, BootID names the last boot whose change was reported, and StoppedAt
+// records a clean daemon stop that no later start has cleared.
 type State struct {
-	SavedAt      time.Time         `json:"saved_at"`
-	FailedUnits  map[string]string `json:"failed_units,omitempty"`
-	StoppedAt    *time.Time        `json:"stopped_at,omitempty"`
-	Cursor       string            `json:"cursor"`
-	KernelCursor string            `json:"kernel_cursor,omitempty"`
-	BootID       string            `json:"boot_id,omitempty"`
+	SavedAt        time.Time         `json:"saved_at"`
+	FailedUnits    map[string]string `json:"failed_units,omitempty"`
+	StoppedAt      *time.Time        `json:"stopped_at,omitempty"`
+	Cursor         string            `json:"cursor"`
+	KernelCursor   string            `json:"kernel_cursor,omitempty"`
+	BootID         string            `json:"boot_id,omitempty"`
+	ReadOnlyMounts []string          `json:"readonly_mounts,omitempty"`
 }
 
 // Load reads the state stored at path; a missing directory or file yields a fresh state because a

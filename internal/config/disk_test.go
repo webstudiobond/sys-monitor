@@ -19,9 +19,10 @@ func TestBuildDiskDefaultsWhenOmitted(t *testing.T) {
 		Cooldown:          defaultDiskCooldown,
 		EscalationStepPct: defaultDiskEscalationStep,
 		Mounts:            []DiskMountConfig{{Path: "/"}},
+		ReadOnly:          ReadOnlyConfig{Enabled: true, CheckInterval: defaultReadOnlyInterval},
 	}
 	if cfg.CheckInterval != want.CheckInterval || cfg.Cooldown != want.Cooldown ||
-		cfg.EscalationStepPct != want.EscalationStepPct || !slices.Equal(cfg.Mounts, want.Mounts) {
+		cfg.EscalationStepPct != want.EscalationStepPct || !slices.Equal(cfg.Mounts, want.Mounts) || cfg.ReadOnly != want.ReadOnly {
 		t.Fatalf("expected default disk config %+v, got %+v", want, cfg)
 	}
 }
@@ -33,11 +34,13 @@ func TestLoadFileParsesDiskConfig(t *testing.T) {
     "check_interval": "2m",
     "cooldown": "0s",
     "escalation_step_pct": 10,
+    "read_only": {"enabled": false, "check_interval": "45s"},
     "mounts": [
       {"path": "/", "threshold_pct": 85, "inode_threshold_pct": 90},
       {"path": "/home"},
       {"path": "/srv/data", "threshold_pct": null, "inode_threshold_pct": null},
-      {"path": "/srv/mail", "inode_threshold_pct": 95}
+      {"path": "/srv/mail", "inode_threshold_pct": 95},
+      {"path": "/mnt/snapshot", "read_only": true}
     ]
   },
   "load": {`)
@@ -49,14 +52,45 @@ func TestLoadFileParsesDiskConfig(t *testing.T) {
 	if cfg.Disk.CheckInterval != 2*time.Minute || cfg.Disk.Cooldown != 0 || cfg.Disk.EscalationStepPct != 10 {
 		t.Fatalf("unexpected disk settings: %+v", cfg.Disk)
 	}
+	if cfg.Disk.ReadOnly != (ReadOnlyConfig{Enabled: false, CheckInterval: 45 * time.Second}) {
+		t.Fatalf("expected the read-only monitor to be switched off with its own interval, got %+v", cfg.Disk.ReadOnly)
+	}
 	wantMounts := []DiskMountConfig{
 		{Path: "/", ThresholdPct: 85, InodeThresholdPct: 90},
 		{Path: "/home"},
 		{Path: "/srv/data"},
 		{Path: "/srv/mail", InodeThresholdPct: 95},
+		{Path: "/mnt/snapshot", ReadOnly: true},
 	}
 	if !slices.Equal(cfg.Disk.Mounts, wantMounts) {
 		t.Fatalf("expected mounts %+v, got %+v", wantMounts, cfg.Disk.Mounts)
+	}
+}
+
+func TestLoadFileKeepsReadOnlyMonitoringOnWhenOmitted(t *testing.T) {
+	t.Parallel()
+
+	doc := mutateConfig(t, `"load": {`, `"disk": {"mounts": [{"path": "/"}]}, "load": {`)
+	cfg, err := loadFromDir(t.Context(), writeTrustedConfig(t, doc))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if want := (ReadOnlyConfig{Enabled: true, CheckInterval: 30 * time.Second}); cfg.Disk.ReadOnly != want {
+		t.Fatalf("expected an existing configuration to gain read-only monitoring with %+v, got %+v", want, cfg.Disk.ReadOnly)
+	}
+
+	for _, enabled := range []string{`"enabled": true`, `"check_interval": "1h"`, `"enabled": true, "check_interval": "10s"`} {
+		doc = mutateConfig(t, `"load": {`, `"disk": {"read_only": {`+enabled+`}, "mounts": [{"path": "/"}]}, "load": {`)
+		cfg, err = loadFromDir(t.Context(), writeTrustedConfig(t, doc))
+		if err != nil {
+			t.Fatalf("unexpected error for %s: %v", enabled, err)
+		}
+		if !cfg.Disk.ReadOnly.Enabled {
+			t.Fatalf("expected read-only monitoring to stay on for %s, got %+v", enabled, cfg.Disk.ReadOnly)
+		}
+	}
+	if cfg.Disk.ReadOnly.CheckInterval != 10*time.Second {
+		t.Fatalf("expected the lower bound of the interval to be accepted, got %+v", cfg.Disk.ReadOnly)
 	}
 }
 
@@ -112,6 +146,12 @@ func TestLoadFileRejectsInvalidDiskConfig(t *testing.T) {
 		{name: "escalation step too low", disk: `"escalation_step_pct": 0, "mounts": [{"path": "/"}]`, wantErr: "escalation_step_pct must be between"},
 		{name: "escalation step too high", disk: `"escalation_step_pct": 51, "mounts": [{"path": "/"}]`, wantErr: "escalation_step_pct must be between"},
 		{name: "unknown disk field", disk: `"extra": 1, "mounts": [{"path": "/"}]`, wantErr: `unknown field "extra"`},
+		{name: "unknown read-only field", disk: `"read_only": {"interval": 1}, "mounts": [{"path": "/"}]`, wantErr: `unknown field "interval"`},
+		{name: "read-only interval too short", disk: `"read_only": {"check_interval": "5s"}, "mounts": [{"path": "/"}]`, wantErr: "read_only.check_interval must be between 10s and 1h0m0s"},
+		{name: "read-only interval too long", disk: `"read_only": {"check_interval": "2h"}, "mounts": [{"path": "/"}]`, wantErr: "read_only.check_interval must be between 10s and 1h0m0s"},
+		{name: "bad read-only interval", disk: `"read_only": {"check_interval": "soon"}, "mounts": [{"path": "/"}]`, wantErr: "disk.read_only.check_interval:"},
+		{name: "read-only switch is not a boolean", disk: `"read_only": {"enabled": "yes"}, "mounts": [{"path": "/"}]`, wantErr: "disk.read_only.enabled"},
+		{name: "mount read-only flag is not a boolean", disk: `"mounts": [{"path": "/", "read_only": "yes"}]`, wantErr: "read_only"},
 	}
 
 	for _, tc := range cases {

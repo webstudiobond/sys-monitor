@@ -6,13 +6,16 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 )
 
 const (
-	mountInfoName     = "mountinfo"
-	mountInfoFieldIdx = 4
-	maxMountInfoSize  = 1 << 20
+	mountInfoName      = "mountinfo"
+	mountInfoRootIdx   = 3
+	mountInfoFieldIdx  = 4
+	mountInfoSeparator = "-"
+	maxMountInfoSize   = 1 << 20
 )
 
 var mountInfoDir = "/proc/self"
@@ -23,19 +26,18 @@ func defaultIsLinux() bool {
 
 var isLinux = defaultIsLinux
 
-// ValidateMountPoints verifies on Linux that each configured path corresponds to an active host mountpoint.
-func ValidateMountPoints(paths []string) error {
-	if !isLinux() {
-		return nil
-	}
-	data, err := readMountInfoFile()
-	if err != nil {
-		return err
-	}
-	return validateMountPointsData(paths, data)
+type mountEntry struct {
+	root         string
+	fsType       string
+	source       string
+	superOptions string
 }
 
-func readMountInfoFile() ([]byte, error) {
+func (e mountEntry) readOnly() bool {
+	return slices.Contains(strings.Split(e.superOptions, ","), "ro")
+}
+
+func readMountInfo() (map[string]mountEntry, error) {
 	root, err := os.OpenRoot(mountInfoDir)
 	if err != nil {
 		return nil, fmt.Errorf("open mountinfo directory: %w", err)
@@ -47,7 +49,10 @@ func readMountInfoFile() ([]byte, error) {
 	}
 
 	data, readErr := readBoundedMountInfo(file)
-	return data, errors.Join(readErr, closeMountInfoRoot(root))
+	if err := errors.Join(readErr, closeMountInfoRoot(root)); err != nil {
+		return nil, err
+	}
+	return parseMountInfo(data), nil
 }
 
 func closeMountInfoRoot(root *os.Root) error {
@@ -72,26 +77,34 @@ func readBoundedMountInfo(file io.ReadCloser) ([]byte, error) {
 	return data, nil
 }
 
-func validateMountPointsData(paths []string, data []byte) error {
-	mounts := parseMountPoints(data)
-	for _, target := range paths {
-		if _, ok := mounts[target]; !ok {
-			return fmt.Errorf("disk mount %q is not an active mountpoint", target)
-		}
-	}
-	return nil
-}
-
-func parseMountPoints(data []byte) map[string]struct{} {
-	mounts := make(map[string]struct{})
+func parseMountInfo(data []byte) map[string]mountEntry {
+	mounts := make(map[string]mountEntry)
 	for line := range strings.SplitSeq(string(data), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) <= mountInfoFieldIdx {
+		point, entry, ok := parseMountEntry(line)
+		if !ok {
 			continue
 		}
-		mounts[unescapeMountField(fields[mountInfoFieldIdx])] = struct{}{}
+		mounts[point] = entry
 	}
 	return mounts
+}
+
+func parseMountEntry(line string) (string, mountEntry, bool) {
+	fields := strings.Fields(line)
+	if len(fields) <= mountInfoFieldIdx {
+		return "", mountEntry{}, false
+	}
+	separator := slices.Index(fields, mountInfoSeparator)
+	if separator <= mountInfoFieldIdx || len(fields) < separator+4 {
+		return "", mountEntry{}, false
+	}
+	entry := mountEntry{
+		root:         unescapeMountField(fields[mountInfoRootIdx]),
+		fsType:       unescapeMountField(fields[separator+1]),
+		source:       unescapeMountField(fields[separator+2]),
+		superOptions: unescapeMountField(fields[separator+3]),
+	}
+	return unescapeMountField(fields[mountInfoFieldIdx]), entry, true
 }
 
 func unescapeMountField(raw string) string {

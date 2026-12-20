@@ -30,16 +30,24 @@ type loadProbe interface {
 	Report(ctx context.Context) (*notify.Message, error)
 }
 
-type diskProbe interface {
+type periodicProbe interface {
 	Interval() time.Duration
-	HasAlerts() bool
 	Check(ctx context.Context, notifier notify.Notifier, now time.Time)
 }
 
+type diskProbe interface {
+	periodicProbe
+	HasAlerts() bool
+}
+
 type unitProbe interface {
-	Interval() time.Duration
+	periodicProbe
 	HasWatches() bool
-	Check(ctx context.Context, notifier notify.Notifier, now time.Time)
+}
+
+type modeProbe interface {
+	periodicProbe
+	Active() bool
 }
 
 type auditRun interface {
@@ -67,6 +75,8 @@ func (c kernelConsumers) enabled() bool {
 type environment struct {
 	loadConfig     func(context.Context) (*config.Config, error)
 	validateMounts func([]string) error
+	hiddenMounts   func([]string) ([]string, error)
+	maskedMounts   func([]string) []string
 	validateUnits  func(context.Context, []string) error
 	inodeWarnings  func([]config.DiskMountConfig) []string
 	newAudit       func(cmdexec.Runner, notify.Notifier, audit.Settings) auditRun
@@ -75,6 +85,7 @@ type environment struct {
 	newLoad        func(cmdexec.Runner, config.LoadConfig, []string, string) loadProbe
 	newDisk        func(config.DiskConfig, string) diskProbe
 	newUnits       func(cmdexec.Runner, config.UnitsConfig, string, string) unitProbe
+	newModes       func(config.DiskConfig, string, string) modeProbe
 	notify         func(context.Context, string) error
 	now            func() time.Time
 	senders        func(*config.Config) []notify.Sender
@@ -88,6 +99,8 @@ func hostEnvironment(runner cmdexec.Runner) *environment {
 	return &environment{
 		loadConfig:     config.Load,
 		validateMounts: load.ValidateMountPoints,
+		hiddenMounts:   load.HiddenMountPoints,
+		maskedMounts:   load.MaskedMountPaths,
 		validateUnits: func(ctx context.Context, units []string) error {
 			return load.ValidateWatchedUnits(ctx, runner, units)
 		},
@@ -98,6 +111,7 @@ func hostEnvironment(runner cmdexec.Runner) *environment {
 		newLoad:       defaultLoadMonitor,
 		newDisk:       defaultDiskMonitor,
 		newUnits:      defaultUnitMonitor,
+		newModes:      defaultMountModes,
 		notify:        sdNotify,
 		now:           time.Now,
 		senders:       buildSenders,
@@ -118,6 +132,10 @@ func defaultDiskMonitor(settings config.DiskConfig, server string) diskProbe {
 
 func defaultUnitMonitor(runner cmdexec.Runner, settings config.UnitsConfig, server, statePath string) unitProbe {
 	return load.NewUnitMonitor(runner, settings, server, statePath)
+}
+
+func defaultMountModes(settings config.DiskConfig, server, statePath string) modeProbe {
+	return load.NewMountModes(settings, server, statePath)
 }
 
 func defaultAuditMonitor(runner cmdexec.Runner, notifier notify.Notifier, settings audit.Settings) auditRun {
@@ -172,9 +190,11 @@ func runDaemon(ctx context.Context, env *environment) error {
 
 	var alive liveness
 	var wg sync.WaitGroup
-	loadMonitor := env.newLoad(env.runner, settings.Load, mountPaths(settings.Disk), settings.ServerName)
-	diskMonitor := env.newDisk(settings.Disk, settings.ServerName)
+	disk, hidden := visibleDisk(settings.Disk, env)
+	loadMonitor := env.newLoad(env.runner, settings.Load, mountPaths(disk), settings.ServerName)
+	diskMonitor := env.newDisk(disk, settings.ServerName)
 	unitMonitor := env.newUnits(env.runner, settings.Units, settings.ServerName, env.statePath)
+	modeMonitor := env.newModes(disk, settings.ServerName, env.statePath)
 	auditMonitor := env.newAudit(env.runner, dispatcher, audit.Settings{
 		ServerName:   settings.ServerName,
 		Whitelist:    settings.Audit.Whitelist,
@@ -184,6 +204,11 @@ func runDaemon(ctx context.Context, env *environment) error {
 	wg.Go(func() {
 		dispatcher.RunRetries(ctx)
 	})
+	if len(hidden) > 0 {
+		wg.Go(func() {
+			announceHiddenMounts(ctx, dispatcher, settings.ServerName, hidden, env.now)
+		})
+	}
 	if rebootMonitor != nil {
 		wg.Go(func() {
 			rebootMonitor.Run(ctx)
@@ -194,12 +219,17 @@ func runDaemon(ctx context.Context, env *environment) error {
 	})
 	if diskMonitor.HasAlerts() {
 		wg.Go(func() {
-			watchDisk(ctx, diskMonitor, dispatcher, env.now)
+			watchProbe(ctx, diskMonitor, dispatcher, env.now)
 		})
 	}
 	if unitMonitor.HasWatches() {
 		wg.Go(func() {
-			watchUnits(ctx, unitMonitor, dispatcher, env.now)
+			watchProbe(ctx, unitMonitor, dispatcher, env.now)
+		})
+	}
+	if modeMonitor.Active() {
+		wg.Go(func() {
+			watchProbe(ctx, modeMonitor, dispatcher, env.now)
 		})
 	}
 	wg.Go(func() {
@@ -235,40 +265,17 @@ func runDaemon(ctx context.Context, env *environment) error {
 	return nil
 }
 
-func mountPaths(disk config.DiskConfig) []string {
-	paths := make([]string, 0, len(disk.Mounts))
-	for _, mount := range disk.Mounts {
-		paths = append(paths, mount.Path)
-	}
-	return paths
-}
+func watchProbe(ctx context.Context, probe periodicProbe, notifier notify.Notifier, now func() time.Time) {
+	probe.Check(ctx, notifier, now())
 
-func watchDisk(ctx context.Context, monitor diskProbe, notifier notify.Notifier, now func() time.Time) {
-	monitor.Check(ctx, notifier, now())
-
-	ticker := time.NewTicker(monitor.Interval())
+	ticker := time.NewTicker(probe.Interval())
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			monitor.Check(ctx, notifier, now())
-		}
-	}
-}
-
-func watchUnits(ctx context.Context, monitor unitProbe, notifier notify.Notifier, now func() time.Time) {
-	monitor.Check(ctx, notifier, now())
-
-	ticker := time.NewTicker(monitor.Interval())
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			monitor.Check(ctx, notifier, now())
+			probe.Check(ctx, notifier, now())
 		}
 	}
 }

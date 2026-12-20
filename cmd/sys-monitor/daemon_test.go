@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -50,6 +52,16 @@ func TestDefaultMonitorsReadTheHost(t *testing.T) {
 	}
 	if unitMonitor.Interval() != time.Minute || !unitMonitor.HasWatches() {
 		t.Fatalf("expected the watched units and the interval to reach the unit monitor: %+v", unitMonitor)
+	}
+	modeMonitor := defaultMountModes(config.DiskConfig{
+		Mounts:   []config.DiskMountConfig{{Path: sandboxMountAt(1)}},
+		ReadOnly: config.ReadOnlyConfig{Enabled: true, CheckInterval: 45 * time.Second},
+	}, "", "")
+	if _, ok := modeMonitor.(*load.MountModes); !ok {
+		t.Fatalf("expected the host read-only remount monitor, got %T", modeMonitor)
+	}
+	if modeMonitor.Interval() != 45*time.Second || !modeMonitor.Active() {
+		t.Fatalf("expected the interval and the watched mount to reach the read-only remount monitor: %+v", modeMonitor)
 	}
 	if hostEnvironment(nil).statePath != audit.DefaultStatePath {
 		t.Fatalf("expected the state of the systemd state directory, got %q", audit.DefaultStatePath)
@@ -441,6 +453,157 @@ func TestRunDaemonStartsDiskMonitorOnlyWhenAlertsConfigured(t *testing.T) {
 	}
 }
 
+func TestRunDaemonStartsMountModesOnlyWhenActive(t *testing.T) {
+	t.Setenv("WATCHDOG_USEC", "")
+
+	tests := []struct {
+		name     string
+		mounts   []config.DiskMountConfig
+		readOnly config.ReadOnlyConfig
+		want     bool
+	}{
+		{
+			name:     "a mount that is writable by design",
+			mounts:   []config.DiskMountConfig{{Path: "/", ReadOnly: true}, {Path: sandboxMountAt(1)}},
+			readOnly: config.ReadOnlyConfig{Enabled: true, CheckInterval: 45 * time.Second},
+			want:     true,
+		},
+		{name: "monitoring switched off", mounts: []config.DiskMountConfig{{Path: "/"}}},
+		{
+			name:     "only mounts declared read-only",
+			mounts:   []config.DiskMountConfig{{Path: "/mnt/snapshot", ReadOnly: true}},
+			readOnly: config.ReadOnlyConfig{Enabled: true, CheckInterval: 45 * time.Second},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			settings := testConfig()
+			settings.Disk.Mounts = tc.mounts
+			settings.Disk.ReadOnly = tc.readOnly
+			rig := newTestRig(t, settings)
+			rig.modes.alertOn = tc.want
+			stop := rig.runUntilCanceled(t)
+
+			if !tc.want {
+				rig.notify.await(t, "READY=1")
+				rig.sender.expectSilence(t)
+				if rig.modes.checks.Load() != 0 {
+					t.Fatalf("expected the read-only remount monitor not to run, got %d checks", rig.modes.checks.Load())
+				}
+				stop(t)
+				return
+			}
+
+			message := rig.sender.await(t)
+			if message.Category != notify.CategoryStorage || message.Title != "🔒 Read-Only Filesystem: srv" {
+				t.Fatalf("expected a read-only filesystem alert, got %+v", message)
+			}
+			if rig.modes.server != testServerName || rig.modes.statePath != rig.env.statePath || !rig.modes.active {
+				t.Fatalf("unexpected read-only remount monitor wiring: %+v", rig.modes)
+			}
+			stop(t)
+		})
+	}
+}
+
+func TestRunDaemonLeavesHiddenMountsOutOfEveryMonitor(t *testing.T) {
+	t.Setenv("WATCHDOG_USEC", "")
+
+	now := time.Date(2026, time.June, 1, 12, 0, 0, 0, time.UTC)
+	root := config.DiskMountConfig{Path: "/"}
+	hiddenMount := config.DiskMountConfig{Path: sandboxMountAt(2), ThresholdPct: 85}
+	declared := config.DiskMountConfig{Path: sandboxMountAt(3), ReadOnly: true}
+	settings := testConfig()
+	settings.ServerName = "sandbox.example.com"
+	settings.Disk.Mounts = []config.DiskMountConfig{root, hiddenMount, declared}
+	rig := newTestRig(t, settings)
+	logs := captureLogs(t)
+	var checked []string
+	rig.env.hiddenMounts = func(paths []string) ([]string, error) {
+		checked = paths
+		return []string{hiddenMount.Path}, nil
+	}
+	rig.env.now = func() time.Time { return now }
+	stop := rig.runUntilCanceled(t)
+
+	message := rig.sender.await(t)
+	want := "Alert Time: 2026-06-01 12:00:00\n\nThe systemd sandbox hides these configured mounts, so the daemon cannot measure them: " +
+		hiddenMount.Path + ".\nAdd a systemd drop-in that exposes them; the README describes it."
+	if message.Category != notify.CategoryHealthcheck || message.Title != "⚠ sys-monitor: sandbox.example.com" || message.Body != want {
+		t.Fatalf("expected one alert about the hidden mounts, got %+v", message)
+	}
+	rig.sender.expectSilence(t)
+
+	visible := []config.DiskMountConfig{root, declared}
+	if !slices.Equal(checked, []string{root.Path, hiddenMount.Path, declared.Path}) {
+		t.Fatalf("expected every configured mount to be checked, got %q", checked)
+	}
+	if !slices.Equal(rig.load.diskPaths, []string{root.Path, declared.Path}) {
+		t.Fatalf("expected the hidden mount to stay out of the load report, got %q", rig.load.diskPaths)
+	}
+	if !slices.Equal(rig.disk.mounts, visible) {
+		t.Fatalf("expected the hidden mount to stay out of the disk monitor, got %+v", rig.disk.mounts)
+	}
+	if !slices.Equal(rig.modes.settings.Mounts, visible) {
+		t.Fatalf("expected the hidden mount to stay out of the read-only remount monitor, got %+v", rig.modes.settings.Mounts)
+	}
+	if !slices.Equal(settings.Disk.Mounts, []config.DiskMountConfig{root, hiddenMount, declared}) {
+		t.Fatalf("expected the loaded configuration to stay untouched, got %+v", settings.Disk.Mounts)
+	}
+	if !strings.Contains(logs.String(), "the systemd sandbox hides configured mounts") {
+		t.Fatalf("expected the hidden mounts to be logged as an error, got %q", logs.String())
+	}
+	stop(t)
+}
+
+func TestRunDaemonKeepsEveryMountWhenTheMountTableIsUnreadable(t *testing.T) {
+	t.Setenv("WATCHDOG_USEC", "")
+
+	settings := testConfig()
+	settings.Disk.Mounts = []config.DiskMountConfig{{Path: "/"}, {Path: sandboxMountAt(2), ThresholdPct: 85}}
+	rig := newTestRig(t, settings)
+	logs := captureLogs(t)
+	rig.env.hiddenMounts = func([]string) ([]string, error) {
+		return nil, errors.New("open mountinfo: permission denied")
+	}
+	rig.disk.alertOn = true
+	stop := rig.runUntilCanceled(t)
+
+	if message := rig.sender.await(t); message.Category != notify.CategoryDisk {
+		t.Fatalf("expected the disk monitor to alert on the configured mount, got %+v", message)
+	}
+	if !slices.Equal(rig.load.diskPaths, []string{"/", sandboxMountAt(2)}) || !slices.Equal(rig.disk.mounts, settings.Disk.Mounts) {
+		t.Fatalf("expected every configured mount to stay monitored, got %q and %+v", rig.load.diskPaths, rig.disk.mounts)
+	}
+	if !strings.Contains(logs.String(), "mount points cannot be checked for systemd placeholders") {
+		t.Fatalf("expected the unreadable mount table to be logged, got %q", logs.String())
+	}
+	stop(t)
+}
+
+func TestRunDaemonKeepsRunningWhenTheHiddenMountsAlertCannotBeSent(t *testing.T) {
+	t.Setenv("WATCHDOG_USEC", "")
+
+	settings := testConfig()
+	settings.Disk.Mounts = []config.DiskMountConfig{{Path: "/"}, {Path: sandboxMountAt(2)}}
+	rig := newTestRig(t, settings)
+	logs := captureLogs(t)
+	rig.env.hiddenMounts = func([]string) ([]string, error) {
+		return []string{sandboxMountAt(2)}, nil
+	}
+	rig.sender.failures.Store(1)
+	stop := rig.runUntilCanceled(t)
+
+	assertSystemdHandshake(t, rig, stop)
+	if !slices.Equal(rig.load.diskPaths, []string{"/"}) {
+		t.Fatalf("expected the hidden mount to stay out of the load report, got %q", rig.load.diskPaths)
+	}
+	if !strings.Contains(logs.String(), "hidden mounts alert cannot be delivered") {
+		t.Fatalf("expected the failed alert to be logged, got %q", logs.String())
+	}
+}
+
 func TestRunDaemonStartsUnitMonitorOnlyWhenConfigured(t *testing.T) {
 	t.Setenv("WATCHDOG_USEC", "")
 
@@ -505,7 +668,7 @@ func TestHostEnvironmentValidatesWatchedUnitsThroughTheRunner(t *testing.T) {
 	}
 }
 
-func TestWatchDiskChecksImmediatelyAndOnEveryTick(t *testing.T) {
+func TestWatchProbeChecksImmediatelyAndOnEveryTick(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -517,44 +680,37 @@ func TestWatchDiskChecksImmediatelyAndOnEveryTick(t *testing.T) {
 		{name: "on every tick", interval: 5 * time.Millisecond, want: 3},
 	}
 
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			probe := &fakeDiskProbe{interval: tc.interval}
-			stop := startLoop(t, "disk loop", func(ctx context.Context) {
-				watchDisk(ctx, probe, newRecordingSender(), time.Now)
-			})
-
-			awaitChecks(t, &probe.checks, tc.want)
-			stop(t)
-		})
-	}
-}
-
-func TestWatchUnitsChecksImmediatelyAndOnEveryTick(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name     string
-		interval time.Duration
-		want     int32
+	probes := []struct {
+		create func(time.Duration) (periodicProbe, *atomic.Int32)
+		name   string
 	}{
-		{name: "before the first tick", interval: time.Hour, want: 1},
-		{name: "on every tick", interval: 5 * time.Millisecond, want: 3},
+		{name: "disk space", create: func(interval time.Duration) (periodicProbe, *atomic.Int32) {
+			probe := &fakeDiskProbe{interval: interval}
+			return probe, &probe.checks
+		}},
+		{name: "watched units", create: func(interval time.Duration) (periodicProbe, *atomic.Int32) {
+			probe := &fakeUnitProbe{interval: interval}
+			return probe, &probe.checks
+		}},
+		{name: "read-only filesystems", create: func(interval time.Duration) (periodicProbe, *atomic.Int32) {
+			probe := &fakeModeProbe{interval: interval}
+			return probe, &probe.checks
+		}},
 	}
 
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+	for _, probe := range probes {
+		for _, tc := range tests {
+			t.Run(probe.name+" "+tc.name, func(t *testing.T) {
+				t.Parallel()
 
-			probe := &fakeUnitProbe{interval: tc.interval}
-			stop := startLoop(t, "unit loop", func(ctx context.Context) {
-				watchUnits(ctx, probe, newRecordingSender(), time.Now)
+				periodic, checks := probe.create(tc.interval)
+				stop := startLoop(t, probe.name+" loop", func(ctx context.Context) {
+					watchProbe(ctx, periodic, newRecordingSender(), time.Now)
+				})
+
+				awaitChecks(t, checks, tc.want)
+				stop(t)
 			})
-
-			awaitChecks(t, &probe.checks, tc.want)
-			stop(t)
-		})
+		}
 	}
 }

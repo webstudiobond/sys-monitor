@@ -54,20 +54,31 @@ type UnitsConfig struct {
 	CheckInterval time.Duration
 }
 
-// DiskConfig keeps the settings of filesystem usage display and low-space alerting.
+// DiskConfig keeps the settings of filesystem usage display, low-space alerting, and read-only
+// remount detection.
 type DiskConfig struct {
 	Mounts            []DiskMountConfig
 	CheckInterval     time.Duration
 	Cooldown          time.Duration
 	EscalationStepPct int
+	ReadOnly          ReadOnlyConfig
+}
+
+// ReadOnlyConfig keeps the settings of the read-only remount monitor. CheckInterval is how often
+// the superblock of every watched mount is inspected.
+type ReadOnlyConfig struct {
+	Enabled       bool
+	CheckInterval time.Duration
 }
 
 // DiskMountConfig defines one monitored filesystem mountpoint and its optional alert thresholds for
-// used space and used inodes.
+// used space and used inodes. ReadOnly marks a filesystem that is read-only by design, so its state
+// is neither watched nor reported.
 type DiskMountConfig struct {
 	Path              string
 	ThresholdPct      int
 	InodeThresholdPct int
+	ReadOnly          bool
 }
 
 // AlertsEnabled reports whether the mount alerts on used space, used inodes, or both; otherwise it

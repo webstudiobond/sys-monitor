@@ -68,12 +68,16 @@ func runConfigValidateCmd(ctx context.Context, args []string, out, errOut io.Wri
 	writeFormatted(out, "  check interval: %s\n", settings.Load.CheckInterval)
 	writeFormatted(out, "  load cooldown:  %s\n", formatWindow(settings.Load.Cooldown))
 	writeFormatted(out, "  disk mounts:    %s\n", formatDiskMounts(settings.Disk))
+	writeFormatted(out, "  read-only fs:   %s\n", formatReadOnly(settings.Disk.ReadOnly))
 	writeFormatted(out, "  watched units:  %s\n", formatWatchedUnits(settings.Units))
 	writeFormatted(out, "  repeat window:  %s\n", formatWindow(settings.Audit.RepeatWindow))
 	writeFormatted(out, "  whitelist:      %d rule(s)\n", len(settings.Audit.Whitelist))
 	writeFormatted(out, "  oom monitoring: %s\n", formatOOM(settings.OOM))
 	writeFormatted(out, "  reboot alerts:  %s\n", formatSwitch(settings.Reboot.Enabled))
 	writeFormatted(out, "  storage errors: %s\n", formatStorage(settings.Storage))
+	for _, path := range env.maskedMounts(mountPaths(settings.Disk)) {
+		writeFormatted(errOut, "warning: %s is under a path hidden by the systemd sandbox unless a drop-in exposes it\n", path)
+	}
 	for _, path := range env.inodeWarnings(settings.Disk.Mounts) {
 		writeFormatted(errOut, "warning: %s does not report inode counts; inode_threshold_pct is ignored\n", path)
 	}
@@ -109,6 +113,13 @@ func formatOOM(settings config.OOMConfig) string {
 	}
 }
 
+func formatReadOnly(settings config.ReadOnlyConfig) string {
+	if !settings.Enabled {
+		return formatSwitch(false)
+	}
+	return "on, every " + settings.CheckInterval.String()
+}
+
 func formatWatchedUnits(units config.UnitsConfig) string {
 	if len(units.Watch) == 0 {
 		return "none"
@@ -119,9 +130,20 @@ func formatWatchedUnits(units config.UnitsConfig) string {
 func formatDiskMounts(disk config.DiskConfig) string {
 	parts := make([]string, 0, len(disk.Mounts))
 	for _, mount := range disk.Mounts {
-		parts = append(parts, fmt.Sprintf("%s (%s)", mount.Path, formatDiskThresholds(mount)))
+		parts = append(parts, fmt.Sprintf("%s (%s)", mount.Path, formatDiskMount(mount)))
 	}
 	return strings.Join(parts, ", ")
+}
+
+func formatDiskMount(mount config.DiskMountConfig) string {
+	switch {
+	case !mount.ReadOnly:
+		return formatDiskThresholds(mount)
+	case mount.AlertsEnabled():
+		return formatDiskThresholds(mount) + ", read-only"
+	default:
+		return "read-only"
+	}
 }
 
 func formatDiskThresholds(mount config.DiskMountConfig) string {

@@ -30,6 +30,10 @@
     "check_interval": "5m",
     "cooldown": "6h",
     "escalation_step_pct": 5,
+    "read_only": {
+      "enabled": true,
+      "check_interval": "30s"
+    },
     "mounts": [
       {
         "path": "/",

@@ -35,6 +35,7 @@ func TestRunConfigCmdSummarizesConfiguration(t *testing.T) {
   check interval: 25s
   load cooldown:  1m0s
   disk mounts:    / (display only)
+  read-only fs:   on, every 30s
   watched units:  none
   repeat window:  10m0s
   whitelist:      1 rule(s)
@@ -55,6 +56,7 @@ func TestRunConfigCmdSummarizesConfiguration(t *testing.T) {
   check interval: 25s
   load cooldown:  1m0s
   disk mounts:    / (>=85%), /boot/efi (inodes >=95%)
+  read-only fs:   on, every 30s
   watched units:  none
   repeat window:  10m0s
   whitelist:      1 rule(s)
@@ -187,6 +189,82 @@ func TestRunConfigCmdSummarisesStorageErrors(t *testing.T) {
 	}
 }
 
+func TestRunConfigCmdSummarisesReadOnlyMonitoring(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		want     string
+		readOnly config.ReadOnlyConfig
+	}{
+		{
+			name:     "default interval",
+			want:     "  read-only fs:   on, every 30s\n",
+			readOnly: config.ReadOnlyConfig{Enabled: true, CheckInterval: 30 * time.Second},
+		},
+		{
+			name:     "custom interval",
+			want:     "  read-only fs:   on, every 1h0m0s\n",
+			readOnly: config.ReadOnlyConfig{Enabled: true, CheckInterval: time.Hour},
+		},
+		{
+			name:     "switched off",
+			want:     "  read-only fs:   off\n",
+			readOnly: config.ReadOnlyConfig{CheckInterval: 30 * time.Second},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			settings := testConfig()
+			settings.Disk.ReadOnly = tc.readOnly
+			rig := newTestRig(t, settings)
+
+			got := captureOutput(t, func(out io.Writer) error {
+				return runConfigValidateCmd(t.Context(), nil, out, io.Discard, rig.env)
+			})
+			if !strings.Contains(got, tc.want) {
+				t.Fatalf("expected the summary to contain %q, got %q", tc.want, got)
+			}
+		})
+	}
+}
+
+func TestRunConfigCmdWarnsAboutMountsUnderMaskedPaths(t *testing.T) {
+	t.Parallel()
+
+	settings := testConfig()
+	settings.Disk.Mounts = []config.DiskMountConfig{{Path: "/"}, {Path: sandboxMountAt(2), ReadOnly: true}, {Path: sandboxMountAt(3)}}
+	rig := newTestRig(t, settings)
+	rig.env.maskedMounts = func(paths []string) []string {
+		return paths[1:]
+	}
+	var checked []config.DiskMountConfig
+	rig.env.inodeWarnings = func(mounts []config.DiskMountConfig) []string {
+		checked = mounts
+		return []string{sandboxMountAt(3)}
+	}
+
+	var out, errOut strings.Builder
+	if err := runConfigValidateCmd(t.Context(), nil, &out, &errOut, rig.env); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	wantErr := "warning: " + sandboxMountAt(2) + " is under a path hidden by the systemd sandbox unless a drop-in exposes it\n" +
+		"warning: " + sandboxMountAt(3) + " is under a path hidden by the systemd sandbox unless a drop-in exposes it\n" +
+		"warning: " + sandboxMountAt(3) + " does not report inode counts; inode_threshold_pct is ignored\n"
+	if errOut.String() != wantErr {
+		t.Fatalf("unexpected warnings:\n%s", errOut.String())
+	}
+	if !strings.Contains(out.String(), "  disk mounts:    / (display only), "+sandboxMountAt(2)+" (read-only), "+sandboxMountAt(3)+" (display only)\n") {
+		t.Fatalf("expected the declared read-only mount to be marked, got %q", out.String())
+	}
+	if !slices.Equal(checked, settings.Disk.Mounts) {
+		t.Fatalf("expected every configured mount to reach the inode warnings, got %+v", checked)
+	}
+}
+
 func TestRunConfigCmdRejectsInvalidConfiguration(t *testing.T) {
 	t.Parallel()
 
@@ -225,8 +303,11 @@ func TestFormatDiskMounts(t *testing.T) {
 		{Path: "/home", ThresholdPct: 85},
 		{Path: "/mnt/usb", InodeThresholdPct: 95},
 		{Path: "/var"},
+		{Path: "/mnt/snapshot", ReadOnly: true},
+		{Path: "/mnt/archive", ThresholdPct: 95, ReadOnly: true},
 	}
-	want := "/ (>=85%, inodes >=90%), /home (>=85%), /mnt/usb (inodes >=95%), /var (display only)"
+	want := "/ (>=85%, inodes >=90%), /home (>=85%), /mnt/usb (inodes >=95%), /var (display only), /mnt/snapshot (read-only), " +
+		"/mnt/archive (>=95%, read-only)"
 	if got := formatDiskMounts(config.DiskConfig{Mounts: mounts}); got != want {
 		t.Fatalf("expected %q, got %q", want, got)
 	}

@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -17,17 +18,18 @@ import (
 var stoppedFixture = time.Date(2026, time.March, 4, 5, 5, 0, 0, time.UTC)
 
 var savedFixture = State{
-	Cursor:       "s=5f1a;i=4c2;b=9d3;m=1a2;t=5e7;x=3c4",
-	KernelCursor: "s=2b7c;i=9e1;b=4d6",
-	BootID:       "11111111-2222-4333-8444-555555555555",
-	SavedAt:      time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC),
-	StoppedAt:    &stoppedFixture,
-	FailedUnits:  map[string]string{"bro-full.service": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+	Cursor:         "s=5f1a;i=4c2;b=9d3;m=1a2;t=5e7;x=3c4",
+	KernelCursor:   "s=2b7c;i=9e1;b=4d6",
+	BootID:         "11111111-2222-4333-8444-555555555555",
+	SavedAt:        time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC),
+	StoppedAt:      &stoppedFixture,
+	FailedUnits:    map[string]string{"bro-full.service": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+	ReadOnlyMounts: []string{"/", "/srv/data"},
 }
 
 func isZeroState(current *State) bool {
 	return current.Cursor == "" && current.KernelCursor == "" && current.BootID == "" && current.StoppedAt == nil &&
-		current.SavedAt.IsZero() && len(current.FailedUnits) == 0
+		current.SavedAt.IsZero() && len(current.FailedUnits) == 0 && len(current.ReadOnlyMounts) == 0
 }
 
 func TestLoadYieldsFreshStateWithoutFile(t *testing.T) {
@@ -50,8 +52,26 @@ func TestSaveThenLoadRoundTrip(t *testing.T) {
 	current, err := Load(path)
 	if err != nil || !current.SavedAt.Equal(savedFixture.SavedAt) || current.Cursor != savedFixture.Cursor ||
 		current.KernelCursor != savedFixture.KernelCursor || current.BootID != savedFixture.BootID ||
-		current.StoppedAt == nil || !current.StoppedAt.Equal(*savedFixture.StoppedAt) || !maps.Equal(current.FailedUnits, savedFixture.FailedUnits) {
+		current.StoppedAt == nil || !current.StoppedAt.Equal(*savedFixture.StoppedAt) || !maps.Equal(current.FailedUnits, savedFixture.FailedUnits) ||
+		!slices.Equal(current.ReadOnlyMounts, savedFixture.ReadOnlyMounts) {
 		t.Fatalf("expected %+v, got %+v, %v", savedFixture, current, err)
+	}
+}
+
+func TestSaveOmitsAnEmptyReadOnlyMountList(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := Save(path, &State{Cursor: "s=3"}); err != nil {
+		t.Fatalf("save state: %v", err)
+	}
+
+	data, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		t.Fatalf("read state: %v", err)
+	}
+	if text := string(data); strings.Contains(text, "readonly_mounts") {
+		t.Fatalf("expected no read-only mounts to stay out of the state, got %s", text)
 	}
 }
 
@@ -258,6 +278,19 @@ func TestUpdatePreservesUntouchedFields(t *testing.T) {
 		t.Fatalf("update cursor again: %v", err)
 	}
 
+	reported := []string{"/var/log"}
+	if err := Update(path, func(current *State) {
+		current.ReadOnlyMounts = reported
+	}); err != nil {
+		t.Fatalf("update read-only mounts: %v", err)
+	}
+
+	if err := Update(path, func(current *State) {
+		current.FailedUnits = nil
+	}); err != nil {
+		t.Fatalf("clear failed units: %v", err)
+	}
+
 	current, err := Load(path)
 	if err != nil {
 		t.Fatalf("load state: %v", err)
@@ -265,11 +298,14 @@ func TestUpdatePreservesUntouchedFields(t *testing.T) {
 	if current.Cursor != "cursor-next" || !current.SavedAt.Equal(savedAt.Add(time.Minute)) {
 		t.Fatalf("expected updated cursor/savedAt, got %+v", current)
 	}
-	if current.FailedUnits["docker.service"] != "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" {
-		t.Fatalf("expected FailedUnits to be preserved, got %+v", current.FailedUnits)
-	}
 	if current.BootID != "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" || current.StoppedAt == nil || !current.StoppedAt.Equal(stoppedAt) {
 		t.Fatalf("expected the boot records to be preserved, got %+v", current)
+	}
+	if !slices.Equal(current.ReadOnlyMounts, reported) {
+		t.Fatalf("expected ReadOnlyMounts to be preserved, got %+v", current)
+	}
+	if len(current.FailedUnits) != 0 {
+		t.Fatalf("expected the cleared failed units to stay cleared, got %+v", current.FailedUnits)
 	}
 }
 
