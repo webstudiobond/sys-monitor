@@ -22,6 +22,7 @@ import (
 	"github.com/webstudiobond/sys-monitor/internal/config"
 	"github.com/webstudiobond/sys-monitor/internal/kernel"
 	"github.com/webstudiobond/sys-monitor/internal/notify"
+	"github.com/webstudiobond/sys-monitor/internal/ntp"
 	"github.com/webstudiobond/sys-monitor/internal/reboot"
 	"github.com/webstudiobond/sys-monitor/internal/state"
 )
@@ -112,6 +113,28 @@ type fakeModeProbe struct {
 	checks    atomic.Int32
 	alertOn   bool
 	active    bool
+}
+
+type fakeNTPProbe struct {
+	server   string
+	settings config.NTPConfig
+	interval time.Duration
+	checks   atomic.Int32
+	alertOn  bool
+}
+
+func (p *fakeNTPProbe) Interval() time.Duration {
+	return p.interval
+}
+
+func (p *fakeNTPProbe) Check(ctx context.Context, notifier notify.Notifier, _ time.Time) {
+	p.checks.Add(1)
+	if !p.alertOn || notifier == nil {
+		return
+	}
+	if err := notifier.Send(ctx, notify.Message{Category: notify.CategoryNTP, Title: "🕐 Clock Unsynchronized: " + p.server, Body: "NTP Client: enabled, not synchronized"}); err != nil {
+		return
+	}
 }
 
 func (p *fakeModeProbe) Interval() time.Duration {
@@ -375,6 +398,7 @@ type testRig struct {
 	disk   *fakeDiskProbe
 	units  *fakeUnitProbe
 	modes  *fakeModeProbe
+	ntp    *fakeNTPProbe
 	audit  *fakeAuditRun
 	kernel *fakeKernelRun
 	reboot *fakeRebootRun
@@ -390,6 +414,7 @@ func newTestRig(t *testing.T, settings *config.Config) *testRig {
 		disk:   &fakeDiskProbe{interval: 5 * time.Millisecond},
 		units:  &fakeUnitProbe{interval: 5 * time.Millisecond},
 		modes:  &fakeModeProbe{interval: 5 * time.Millisecond},
+		ntp:    &fakeNTPProbe{interval: 5 * time.Millisecond},
 		audit:  &fakeAuditRun{started: make(chan struct{}), progress: true},
 		kernel: &fakeKernelRun{started: make(chan struct{}), progress: true},
 		notify: newNotifyRecorder(),
@@ -468,8 +493,16 @@ func newTestRig(t *testing.T, settings *config.Config) *testRig {
 			rig.modes.active = rig.modes.active && current.ReadOnly.Enabled
 			return rig.modes
 		},
-		notify:       rig.notify.notify,
-		now:          time.Now,
+		newNTP: func(current config.NTPConfig, server string) periodicProbe {
+			rig.ntp.settings = current
+			rig.ntp.server = server
+			return rig.ntp
+		},
+		notify: rig.notify.notify,
+		now:    time.Now,
+		queryClock: func(context.Context) (ntp.Status, error) {
+			return ntp.Status{Synchronized: true}, nil
+		},
 		senders:      func(*config.Config) []notify.Sender { return []notify.Sender{rig.sender} },
 		statePath:    filepath.Join(t.TempDir(), "state.json"),
 		housekeeping: 5 * time.Millisecond,

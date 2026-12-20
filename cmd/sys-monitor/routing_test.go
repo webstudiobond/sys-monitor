@@ -50,30 +50,37 @@ func TestBuildRoutingConvertsRules(t *testing.T) {
 		OOM:         &config.RouteRule{Channels: []string{"ntfy-oom"}},
 		Storage:     &config.RouteRule{Channels: []string{"ntfy-storage"}, Escalate: &config.EscalationRule{After: 3, Window: time.Hour, Channels: []string{"mx-ops"}}},
 		Reboot:      &config.RouteRule{Channels: []string{"ntfy-reboot"}},
+		NTP:         &config.RouteRule{Channels: []string{"ntfy-ntp"}, Escalate: &config.EscalationRule{After: 2, Window: 12 * time.Hour, Channels: []string{"mx-ntp"}}},
 		Healthcheck: &config.RouteRule{Channels: []string{"tg-backup"}},
 	}
-	got := buildRouting(cfg)
+	got := buildRouting(&cfg)
 	if got.Default == nil || got.Default.Escalate == nil || got.Default.Escalate.After != 2 || !slices.Equal(got.Default.Fallback, []string{"tg-fallback"}) {
 		t.Fatalf("unexpected default route: %+v", got.Default)
 	}
-	storage := got.ByCategory[notify.CategoryStorage]
-	if storage == nil || storage.Escalate == nil || storage.Escalate.After != 3 || storage.Escalate.Window != time.Hour {
-		t.Fatalf("expected storage alerts to keep their escalation: %+v", storage)
-	}
+	assertEscalation(t, got.ByCategory[notify.CategoryStorage], 3, time.Hour, "storage")
+	assertEscalation(t, got.ByCategory[notify.CategoryNTP], 2, 12*time.Hour, "clock")
 	for _, category := range []notify.Category{notify.CategoryAudit, notify.CategoryDisk, notify.CategoryHealthcheck, notify.CategoryOOM, notify.CategoryReboot} {
 		if got.ByCategory[category] == nil {
 			t.Fatalf("expected a route for %s alerts: %+v", category, got.ByCategory)
 		}
 	}
-	if got.ByCategory[notify.CategoryLoad] != nil || len(got.ByCategory) != 6 {
+	if got.ByCategory[notify.CategoryLoad] != nil || len(got.ByCategory) != 7 {
 		t.Fatalf("expected only the configured categories to be routed: %+v", got.ByCategory)
+	}
+}
+
+func assertEscalation(t *testing.T, route *notify.Route, after int, window time.Duration, label string) {
+	t.Helper()
+
+	if route == nil || route.Escalate == nil || route.Escalate.After != after || route.Escalate.Window != window {
+		t.Fatalf("expected %s alerts to keep their escalation: %+v", label, route)
 	}
 }
 
 func TestBuildRoutingWithoutRulesFallsBackToEveryChannel(t *testing.T) {
 	t.Parallel()
 
-	got := buildRouting(config.RoutingConfig{})
+	got := buildRouting(&config.RoutingConfig{})
 	if got.Default != nil || got.ByCategory != nil {
 		t.Fatalf("expected no routes without rules, got %+v", got)
 	}

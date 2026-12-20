@@ -13,6 +13,7 @@ import (
 
 	"github.com/webstudiobond/sys-monitor/internal/config"
 	"github.com/webstudiobond/sys-monitor/internal/notify"
+	"github.com/webstudiobond/sys-monitor/internal/ntp"
 )
 
 func TestRunConfigCmdSummarizesConfiguration(t *testing.T) {
@@ -42,6 +43,7 @@ func TestRunConfigCmdSummarizesConfiguration(t *testing.T) {
   oom monitoring: on, window 15m0s
   reboot alerts:  on
   storage errors: on, burst 30s, cooldown 1h0m0s
+  clock sync:     off
 `,
 		},
 		{
@@ -63,6 +65,7 @@ func TestRunConfigCmdSummarizesConfiguration(t *testing.T) {
   oom monitoring: on, window 15m0s
   reboot alerts:  on
   storage errors: on, burst 30s, cooldown 1h0m0s
+  clock sync:     off
 `,
 		},
 	}
@@ -184,6 +187,110 @@ func TestRunConfigCmdSummarisesStorageErrors(t *testing.T) {
 			})
 			if !strings.Contains(got, tc.want) {
 				t.Fatalf("expected the summary to contain %q, got %q", tc.want, got)
+			}
+		})
+	}
+}
+
+func TestRunConfigCmdSummarisesClockSync(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		want string
+		ntp  config.NTPConfig
+	}{
+		{
+			name: "clock sync off",
+			want: "  clock sync:     off\n",
+		},
+		{
+			name: "with cooldown",
+			want: "  clock sync:     on, every 5m0s, grace 10m0s, cooldown 1h0m0s\n",
+			ntp:  config.NTPConfig{Enabled: true, CheckInterval: 5 * time.Minute, Grace: 10 * time.Minute, Cooldown: time.Hour},
+		},
+		{
+			name: "once per episode",
+			want: "  clock sync:     on, every 2m0s, grace 0s, once per episode\n",
+			ntp:  config.NTPConfig{Enabled: true, CheckInterval: 2 * time.Minute},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			settings := testConfig()
+			settings.NTP = tc.ntp
+			rig := newTestRig(t, settings)
+
+			got := captureOutput(t, func(out io.Writer) error {
+				return runConfigValidateCmd(t.Context(), nil, out, io.Discard, rig.env)
+			})
+			if !strings.Contains(got, tc.want) {
+				t.Fatalf("expected the summary to contain %q, got %q", tc.want, got)
+			}
+		})
+	}
+}
+
+func TestRunConfigCmdChecksClockSynchronization(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		queryErr   error
+		name       string
+		wantErrOut string
+		status     ntp.Status
+		enabled    bool
+		wantQuery  bool
+	}{
+		{name: "disabled skips the bus query"},
+		{name: "synchronized clock stays quiet", enabled: true, wantQuery: true, status: ntp.Status{Synchronized: true}},
+		{
+			name:       "unsynchronized with NTP enabled warns",
+			enabled:    true,
+			wantQuery:  true,
+			status:     ntp.Status{NTPEnabled: true},
+			wantErrOut: "warning: system clock is currently not synchronized\n",
+		},
+		{
+			name:       "unsynchronized without NTP warns",
+			enabled:    true,
+			wantQuery:  true,
+			wantErrOut: "warning: system clock is not synchronized and no NTP client is enabled on this host\n",
+		},
+		{
+			name:       "query error warns without failing",
+			enabled:    true,
+			wantQuery:  true,
+			queryErr:   errors.New("bus unavailable"),
+			wantErrOut: "warning: clock synchronization cannot be queried: bus unavailable\n",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			settings := testConfig()
+			settings.NTP = config.NTPConfig{Enabled: tc.enabled, CheckInterval: 5 * time.Minute, Grace: 10 * time.Minute, Cooldown: time.Hour}
+			rig := newTestRig(t, settings)
+			queried := false
+			rig.env.queryClock = func(context.Context) (ntp.Status, error) {
+				queried = true
+				return tc.status, tc.queryErr
+			}
+
+			var errOut strings.Builder
+			if err := runConfigValidateCmd(t.Context(), nil, io.Discard, &errOut, rig.env); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if queried != tc.wantQuery {
+				t.Fatalf("expected queried=%v, got %v", tc.wantQuery, queried)
+			}
+			if errOut.String() != tc.wantErrOut {
+				t.Fatalf("expected stderr %q, got %q", tc.wantErrOut, errOut.String())
 			}
 		})
 	}
@@ -631,7 +738,7 @@ func TestUnreadableStateMessage(t *testing.T) {
 	}
 }
 
-func TestUnmonitoredListsTheEnabledKernelMonitors(t *testing.T) {
+func TestUnmonitoredListsTheEnabledMonitors(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -639,11 +746,14 @@ func TestUnmonitoredListsTheEnabledKernelMonitors(t *testing.T) {
 		want    string
 		oom     bool
 		storage bool
+		ntp     bool
 	}{
-		{name: "both monitors", oom: true, storage: true, want: "SSH logins, OOM kills, storage errors, and the load average"},
+		{name: "all optional monitors", oom: true, storage: true, ntp: true, want: "SSH logins, OOM kills, storage errors, clock synchronization, and the load average"},
+		{name: "kernel monitors", oom: true, storage: true, want: "SSH logins, OOM kills, storage errors, and the load average"},
 		{name: "OOM kills alone", oom: true, want: "SSH logins, OOM kills, and the load average"},
 		{name: "storage errors alone", storage: true, want: "SSH logins, storage errors, and the load average"},
-		{name: "neither", want: "SSH logins and the load average"},
+		{name: "clock sync alone", ntp: true, want: "SSH logins, clock synchronization, and the load average"},
+		{name: "none", want: "SSH logins and the load average"},
 	}
 
 	for _, tc := range tests {
@@ -653,6 +763,7 @@ func TestUnmonitoredListsTheEnabledKernelMonitors(t *testing.T) {
 			settings := &config.Config{
 				OOM:     config.OOMConfig{Enabled: tc.oom},
 				Storage: config.StorageConfig{Enabled: tc.storage},
+				NTP:     config.NTPConfig{Enabled: tc.ntp},
 			}
 			if got := unmonitored(settings); got != tc.want {
 				t.Fatalf("expected %q, got %q", tc.want, got)

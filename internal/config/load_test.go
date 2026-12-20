@@ -149,7 +149,7 @@ func TestLoadFileShippedExampleStaysValid(t *testing.T) {
 	if len(cfg.Channels) != 6 {
 		t.Fatalf("expected the example to demonstrate six channels, got %+v", cfg.Channels)
 	}
-	assertExampleRouting(t, cfg.Routing)
+	assertExampleRouting(t, &cfg.Routing)
 	wantMounts := []DiskMountConfig{
 		{Path: "/", ThresholdPct: 85, InodeThresholdPct: 90},
 		{Path: "/home", ThresholdPct: 85},
@@ -183,9 +183,12 @@ func assertExampleMonitors(t *testing.T, cfg *Config) {
 	if !cfg.Storage.Enabled || cfg.Storage.Burst != 30*time.Second || cfg.Storage.Cooldown != time.Hour {
 		t.Fatalf("unexpected example storage settings: %+v", cfg.Storage)
 	}
+	if cfg.NTP.Enabled || cfg.NTP.CheckInterval != defaultNTPCheckInterval || cfg.NTP.Grace != defaultNTPGrace || cfg.NTP.Cooldown != defaultNTPCooldown {
+		t.Fatalf("expected the example to demonstrate a switched off clock monitor with the default timings, got %+v", cfg.NTP)
+	}
 }
 
-func assertExampleRouting(t *testing.T, routing RoutingConfig) {
+func assertExampleRouting(t *testing.T, routing *RoutingConfig) {
 	t.Helper()
 
 	rules := []struct {
@@ -200,6 +203,7 @@ func assertExampleRouting(t *testing.T, routing RoutingConfig) {
 		{name: "oom", rule: routing.OOM},
 		{name: "reboot", rule: routing.Reboot},
 		{name: "storage", rule: routing.Storage},
+		{name: "ntp", rule: routing.NTP},
 		{name: "healthcheck", rule: routing.Healthcheck},
 	}
 	for _, tc := range rules {

@@ -46,6 +46,7 @@ type Config struct {
 	OOM        OOMConfig
 	Reboot     RebootConfig
 	Storage    StorageConfig
+	NTP        NTPConfig
 }
 
 // UnitsConfig keeps the settings of watched systemd unit failure monitoring.
@@ -121,6 +122,17 @@ type StorageConfig struct {
 	Cooldown time.Duration
 }
 
+// NTPConfig keeps the settings of the clock synchronization monitor, which stays off until its
+// block appears in the configuration. Grace is how long the clock must stay unsynchronized before
+// the first alert. Cooldown is how long one alert holds back the next one, doubling after every
+// alert up to a day; zero reports an episode once.
+type NTPConfig struct {
+	Enabled       bool
+	CheckInterval time.Duration
+	Grace         time.Duration
+	Cooldown      time.Duration
+}
+
 // ChannelConfig describes one named notification destination.
 type ChannelConfig struct {
 	Telegram TelegramConfig
@@ -162,6 +174,7 @@ type RoutingConfig struct {
 	OOM         *RouteRule
 	Reboot      *RouteRule
 	Storage     *RouteRule
+	NTP         *RouteRule
 	Healthcheck *RouteRule
 }
 

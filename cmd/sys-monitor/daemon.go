@@ -14,6 +14,7 @@ import (
 	"github.com/webstudiobond/sys-monitor/internal/kernel"
 	"github.com/webstudiobond/sys-monitor/internal/load"
 	"github.com/webstudiobond/sys-monitor/internal/notify"
+	"github.com/webstudiobond/sys-monitor/internal/ntp"
 	"github.com/webstudiobond/sys-monitor/internal/oom"
 	"github.com/webstudiobond/sys-monitor/internal/reboot"
 	"github.com/webstudiobond/sys-monitor/internal/storage"
@@ -86,8 +87,10 @@ type environment struct {
 	newDisk        func(config.DiskConfig, string) diskProbe
 	newUnits       func(cmdexec.Runner, config.UnitsConfig, string, string) unitProbe
 	newModes       func(config.DiskConfig, string, string) modeProbe
+	newNTP         func(config.NTPConfig, string) periodicProbe
 	notify         func(context.Context, string) error
 	now            func() time.Time
+	queryClock     func(context.Context) (ntp.Status, error)
 	senders        func(*config.Config) []notify.Sender
 	runner         cmdexec.Runner
 	statePath      string
@@ -112,8 +115,10 @@ func hostEnvironment(runner cmdexec.Runner) *environment {
 		newDisk:       defaultDiskMonitor,
 		newUnits:      defaultUnitMonitor,
 		newModes:      defaultMountModes,
+		newNTP:        defaultNTPMonitor,
 		notify:        sdNotify,
 		now:           time.Now,
+		queryClock:    ntp.QueryStatus,
 		senders:       buildSenders,
 		runner:        runner,
 		statePath:     audit.DefaultStatePath,
@@ -136,6 +141,15 @@ func defaultUnitMonitor(runner cmdexec.Runner, settings config.UnitsConfig, serv
 
 func defaultMountModes(settings config.DiskConfig, server, statePath string) modeProbe {
 	return load.NewMountModes(settings, server, statePath)
+}
+
+func defaultNTPMonitor(settings config.NTPConfig, server string) periodicProbe {
+	return ntp.NewMonitor(ntp.Settings{
+		ServerName:    server,
+		CheckInterval: settings.CheckInterval,
+		Grace:         settings.Grace,
+		Cooldown:      settings.Cooldown,
+	})
 }
 
 func defaultAuditMonitor(runner cmdexec.Runner, notifier notify.Notifier, settings audit.Settings) auditRun {
@@ -178,7 +192,7 @@ func runDaemon(ctx context.Context, env *environment) error {
 		return fmt.Errorf("load configuration: %w", err)
 	}
 
-	dispatcher := notify.NewDispatcher(buildRouting(settings.Routing), env.senders(settings)...)
+	dispatcher := notify.NewDispatcher(buildRouting(&settings.Routing), env.senders(settings)...)
 	dispatcher.EnableRetries()
 	slog.Info("sys-monitor started", "version", AppVersion, "server", settings.ServerName, "channels", dispatcher.Names())
 
@@ -230,6 +244,12 @@ func runDaemon(ctx context.Context, env *environment) error {
 	if modeMonitor.Active() {
 		wg.Go(func() {
 			watchProbe(ctx, modeMonitor, dispatcher, env.now)
+		})
+	}
+	if settings.NTP.Enabled {
+		clockMonitor := env.newNTP(settings.NTP, settings.ServerName)
+		wg.Go(func() {
+			watchProbe(ctx, clockMonitor, dispatcher, env.now)
 		})
 	}
 	wg.Go(func() {

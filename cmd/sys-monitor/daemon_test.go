@@ -17,6 +17,7 @@ import (
 	"github.com/webstudiobond/sys-monitor/internal/kernel"
 	"github.com/webstudiobond/sys-monitor/internal/load"
 	"github.com/webstudiobond/sys-monitor/internal/notify"
+	"github.com/webstudiobond/sys-monitor/internal/ntp"
 	"github.com/webstudiobond/sys-monitor/internal/oom"
 	"github.com/webstudiobond/sys-monitor/internal/reboot"
 	"github.com/webstudiobond/sys-monitor/internal/state"
@@ -65,6 +66,22 @@ func TestDefaultMonitorsReadTheHost(t *testing.T) {
 	}
 	if hostEnvironment(nil).statePath != audit.DefaultStatePath {
 		t.Fatalf("expected the state of the systemd state directory, got %q", audit.DefaultStatePath)
+	}
+}
+
+func TestHostEnvironmentWiresNTP(t *testing.T) {
+	t.Parallel()
+
+	ntpMonitor := defaultNTPMonitor(config.NTPConfig{Enabled: true, CheckInterval: 2 * time.Minute, Grace: 5 * time.Minute, Cooldown: time.Hour}, "")
+	if _, ok := ntpMonitor.(*ntp.Monitor); !ok {
+		t.Fatalf("expected the host clock monitor, got %T", ntpMonitor)
+	}
+	if ntpMonitor.Interval() != 2*time.Minute {
+		t.Fatalf("expected the configured interval to reach the clock monitor, got %s", ntpMonitor.Interval())
+	}
+	env := hostEnvironment(nil)
+	if env.newNTP == nil || env.queryClock == nil {
+		t.Fatal("expected the host environment to wire the clock monitor and status query")
 	}
 }
 
@@ -507,6 +524,52 @@ func TestRunDaemonStartsMountModesOnlyWhenActive(t *testing.T) {
 	}
 }
 
+func TestRunDaemonStartsNTPMonitorOnlyWhenEnabled(t *testing.T) {
+	t.Setenv("WATCHDOG_USEC", "")
+
+	tests := []struct {
+		name string
+		ntp  config.NTPConfig
+		want bool
+	}{
+		{name: "clock sync disabled"},
+		{
+			name: "enabled",
+			ntp:  config.NTPConfig{Enabled: true, CheckInterval: 5 * time.Minute, Grace: 10 * time.Minute, Cooldown: time.Hour},
+			want: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			settings := testConfig()
+			settings.NTP = tc.ntp
+			rig := newTestRig(t, settings)
+			rig.ntp.alertOn = tc.want
+			stop := rig.runUntilCanceled(t)
+
+			if !tc.want {
+				rig.notify.await(t, "READY=1")
+				rig.sender.expectSilence(t)
+				if rig.ntp.checks.Load() != 0 {
+					t.Fatalf("expected the clock monitor not to run while disabled, got %d checks", rig.ntp.checks.Load())
+				}
+				stop(t)
+				return
+			}
+
+			message := rig.sender.await(t)
+			if message.Category != notify.CategoryNTP || message.Title != "🕐 Clock Unsynchronized: srv" {
+				t.Fatalf("expected an unsynchronized clock alert, got %+v", message)
+			}
+			if rig.ntp.server != testServerName || rig.ntp.settings != tc.ntp {
+				t.Fatalf("unexpected clock monitor wiring: %+v", rig.ntp)
+			}
+			stop(t)
+		})
+	}
+}
+
 func TestRunDaemonLeavesHiddenMountsOutOfEveryMonitor(t *testing.T) {
 	t.Setenv("WATCHDOG_USEC", "")
 
@@ -694,6 +757,10 @@ func TestWatchProbeChecksImmediatelyAndOnEveryTick(t *testing.T) {
 		}},
 		{name: "read-only filesystems", create: func(interval time.Duration) (periodicProbe, *atomic.Int32) {
 			probe := &fakeModeProbe{interval: interval}
+			return probe, &probe.checks
+		}},
+		{name: "clock synchronization", create: func(interval time.Duration) (periodicProbe, *atomic.Int32) {
+			probe := &fakeNTPProbe{interval: interval}
 			return probe, &probe.checks
 		}},
 	}

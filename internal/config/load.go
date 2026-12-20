@@ -20,6 +20,7 @@ type fileConfig struct {
 	OOM        *fileOOM                   `json:"oom"`
 	Reboot     *fileReboot                `json:"reboot"`
 	Storage    *fileStorage               `json:"storage"`
+	NTP        *fileNTP                   `json:"ntp"`
 	Load       fileLoad                   `json:"load"`
 	ServerName string                     `json:"server_name"`
 	Audit      fileAudit                  `json:"audit"`
@@ -115,6 +116,11 @@ func buildConfig(raw *fileConfig) (*Config, error) {
 		return nil, err
 	}
 
+	ntpCfg, err := buildNTP(raw.NTP)
+	if err != nil {
+		return nil, err
+	}
+
 	channels, known, err := buildChannels(raw.Channels)
 	if err != nil {
 		return nil, err
@@ -134,6 +140,7 @@ func buildConfig(raw *fileConfig) (*Config, error) {
 		OOM:        oomCfg,
 		Reboot:     buildReboot(raw.Reboot),
 		Storage:    storageCfg,
+		NTP:        ntpCfg,
 		Routing:    routing,
 		Load:       loadCfg,
 	}, nil

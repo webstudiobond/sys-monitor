@@ -1,8 +1,8 @@
 # sys-monitor
 
-Single-binary monitor for Debian-based systems running systemd. Reports accepted SSH logins, high load, low disk space and inodes, failed units, OOM kills, storage and filesystem errors, filesystems remounted read-only, and host reboots to Telegram, Matrix, and ntfy.
+Single-binary monitor for Debian-based systems running systemd. Reports accepted SSH logins, high load, low disk space and inodes, failed units, OOM kills, storage and filesystem errors, filesystems remounted read-only, host reboots, and unsynchronized system clocks to Telegram, Matrix, and ntfy.
 
-Opens no ports. Executes two binaries, `journalctl` and `systemctl`, by absolute path.
+Opens no ports. Executes two binaries, `journalctl` and `systemctl`, by absolute path. Reads clock synchronization status over the system D-Bus socket.
 
 ## Alerts
 
@@ -15,6 +15,7 @@ Opens no ports. Executes two binaries, `journalctl` and `systemctl`, by absolute
 | `oom` | The kernel out-of-memory killer kills a process. The first kill after a quiet period is reported in detail; kills that follow within `oom.window` are condensed into one summary |
 | `reboot` | The host booted again. Every change of the kernel boot ID is reported once, with the boot time, uptime, and the last heartbeat of the previous boot |
 | `storage` | The kernel logs a storage or filesystem error: block I/O errors, ext4 errors and remounts to read-only, journal (JBD2) failures, or a critical device-mapper error; or a configured mount turns read-only. Kernel errors are counted per device and error class and reported in bursts; a read-only filesystem is reported once per transition |
+| `ntp` | The system clock stays unsynchronized for `ntp.grace`; re-alerts after `ntp.cooldown`, doubling up to 24 hours (or once per episode when `ntp.cooldown` is `0s`) |
 | `healthcheck` | The daemon heartbeat is over 5 minutes old or its state is unreadable; checked hourly by timer |
 
 The `load` alert carries a one-second sample: CPU, memory, swap, disk and network throughput, filesystem usage, PSI, and the top five processes. Repeated `load` alerts back off from `cooldown` to 15 minutes.
@@ -28,6 +29,8 @@ The `storage` alert covers block I/O errors, ext4 errors, journal (JBD2) failure
 After a restart, logins accepted during downtime are replayed from the saved journal cursor, condensed into a single summary if more than 20 occurred or downtime exceeded 10 minutes. OOM kills from the downtime are replayed the same way from the saved kernel journal cursor: the first in detail, the rest as one summary. Storage errors from the downtime are replayed into one report that quotes the downtime. The first start follows the live kernel journal and reports nothing from before it.
 
 A configured mount that turns read-only is reported under the title `Read-Only Filesystem` with its filesystem type, device, and superblock options. The daemon reads the superblock options from `/proc/self/mountinfo`, so it is unaffected by the per-mount `ro` flag that the systemd sandbox sets. A filesystem that is already read-only when it is first seen, including after a daemon restart, is reported once as well; a filesystem whose read-only state was saved before a restart stays quiet. The mount is watched again only after it has turned writable, which is logged without a notification. An alert that cannot be delivered is retried from its check interval up to every 5 minutes. This covers `ext4` and `btrfs`: `xfs` shuts down on fatal errors instead of remounting read-only, which the kernel journal monitor reports.
+
+The `ntp` monitor is disabled by default (`ntp.enabled: false`). It reads `NTPSynchronized` (and `NTP` only when unsynchronized) from `systemd-timedated` over `/run/dbus/system_bus_socket`, so it never invokes clock syscalls and stays compatible with `ProtectClock=yes`. Transient D-Bus or service errors are logged once and treated as unknown without alerting, keeping any open episode's timer intact. Recovery is logged without a notification, and an alert that no channel accepts is retried at the next check with the same message ID.
 
 ## Security
 
@@ -79,6 +82,10 @@ The package installs no config. Create `/etc/sys-monitor/config.json` for your h
 | `storage.enabled` | `true` | Reports storage and filesystem errors that the kernel logs. |
 | `storage.burst` | `30s` | Period in which errors that follow the first one are collected into one report. `1s`–`5m`; `0s` reports the first error at once. |
 | `storage.cooldown` | `1h` | Minimum interval between the summaries of one device and error class. Doubles after each summary, up to 24 hours. Also how long a device must stay quiet for its episode to end. `1m`–`24h`. |
+| `ntp.enabled` | `false` | Reports when the system clock stays unsynchronized. Disabled by default; omit the `ntp` block to keep it off. |
+| `ntp.check_interval` | `5m` | How often clock synchronization is queried over D-Bus. `1m`–`1h`. |
+| `ntp.grace` | `10m` | How long the clock must stay unsynchronized before the first alert. `0s`–`24h`. |
+| `ntp.cooldown` | `1h` | Minimum interval between repeat alerts while the clock stays unsynchronized. Doubles after each alert, up to 24 hours. `1m`–`24h`; `0s` sends one alert per episode. |
 
 Each `user` may appear in one whitelist rule only: list every network and key of that account in that rule. Rules without `user` may repeat. Every list takes 1–16 values, and the whole whitelist takes up to 512 `ip` and `fingerprint` values. A `/0` prefix is rejected because it would whitelist every address. A rule that sets both lists accepts any of its keys from any of its networks.
 
@@ -111,7 +118,7 @@ Routing:
 
 | Key | Description |
 | --- | --- |
-| `routing.<category>` | Delivery rule for one category: `audit`, `load`, `disk`, `units`, `oom`, `storage`, `reboot`, `healthcheck`, or `default`. |
+| `routing.<category>` | Delivery rule for one category: `audit`, `load`, `disk`, `units`, `oom`, `storage`, `reboot`, `ntp`, `healthcheck`, or `default`. |
 | `routing.<category>.channels` | Primary destinations. Required, at least one. |
 | `routing.<category>.fallback` | Destinations tried only when every primary channel fails. Optional. |
 | `routing.<category>.escalate.after` | Number of alerts within `window` that triggers escalation. At least 2. |
@@ -137,7 +144,7 @@ sudo sys-monitor config validate
 sudo sys-monitor test-notify
 ```
 
-`config validate` checks the config, the configured mount points, and the watched units, and warns on stderr when an `inode_threshold_pct` is set on a filesystem that reports no inode count or when a mount lies under a path hidden by the systemd sandbox. `test-notify` sends a sample load report to every channel.
+`config validate` checks the config, the configured mount points, and the watched units, and warns on stderr when an `inode_threshold_pct` is set on a filesystem that reports no inode count or when a mount lies under a path hidden by the systemd sandbox. When `ntp.enabled` is true, it also queries clock synchronization over D-Bus and warns on stderr if the query fails or the clock is not synchronized. `test-notify` sends a sample load report to every channel.
 
 ## Activation
 

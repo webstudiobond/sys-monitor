@@ -18,6 +18,7 @@ func TestBuildMultipleNamedChannelsOfSameType(t *testing.T) {
     "ntfy-load": {"type": "ntfy", "url": "https://ntfy.example.org", "topic": "load_topic"},
     "mx-ops": {"type": "matrix", "url": "https://matrix.example.com", "room_id": "!ops:example.com", "access_token": "syt_ops"},
     "mx-sec": {"type": "matrix", "url": "https://matrix.example.com", "room_id": "!sec:example.com", "access_token": "syt_sec"},
+    "mx-clock": {"type": "matrix", "url": "https://matrix.example.com", "room_id": "!clock:example.com", "access_token": "syt_clock"},
     "tg-oncall": {"type": "telegram", "bot_token": "100000001:tgTestTokenExample00000000000000001", "chat_id": "-1001"}
   },
   "routing": {
@@ -54,6 +55,10 @@ func TestBuildMultipleNamedChannelsOfSameType(t *testing.T) {
       "escalate": {"after": 3, "window": "20m", "channels": ["ntfy-ssh"]},
       "fallback": ["tg-oncall"]
     },
+    "ntp": {
+      "channels": ["mx-clock"],
+      "escalate": {"after": 2, "window": "6h", "channels": ["mx-ops"]}
+    },
     "healthcheck": {
       "channels": ["tg-oncall"]
     }
@@ -68,19 +73,17 @@ func TestBuildMultipleNamedChannelsOfSameType(t *testing.T) {
 	for _, ch := range cfg.Channels {
 		gotNames = append(gotNames, ch.Name)
 	}
-	wantNames := []string{"mx-ops", "mx-sec", "ntfy-load", "ntfy-ssh", "tg-oncall"}
+	wantNames := []string{"mx-clock", "mx-ops", "mx-sec", "ntfy-load", "ntfy-ssh", "tg-oncall"}
 	if !slices.Equal(gotNames, wantNames) {
 		t.Fatalf("expected sorted channels %q, got %q", wantNames, gotNames)
 	}
-	if cfg.Routing.Default == nil || cfg.Routing.Default.Escalate == nil || cfg.Routing.Default.Escalate.After != 2 || cfg.Routing.Default.Escalate.Window != 15*time.Minute {
-		t.Fatalf("unexpected default routing: %+v", cfg.Routing.Default)
-	}
+	assertEscalation(t, "default", cfg.Routing.Default, 2, 15*time.Minute)
 	assertRouteChannels(t, "audit", cfg.Routing.Audit, []string{"ntfy-ssh", "mx-sec"})
 	assertRouteChannels(t, "oom", cfg.Routing.OOM, []string{"ntfy-load"})
 	assertRouteChannels(t, "storage", cfg.Routing.Storage, []string{"mx-ops"})
-	if cfg.Routing.Storage.Escalate == nil || cfg.Routing.Storage.Escalate.After != 3 || cfg.Routing.Storage.Escalate.Window != 20*time.Minute {
-		t.Fatalf("expected storage alerts to escalate, got %+v", cfg.Routing.Storage)
-	}
+	assertRouteChannels(t, "ntp", cfg.Routing.NTP, []string{"mx-clock"})
+	assertEscalation(t, "storage", cfg.Routing.Storage, 3, 20*time.Minute)
+	assertEscalation(t, "ntp", cfg.Routing.NTP, 2, 6*time.Hour)
 	others := map[string]*RouteRule{
 		"load":        cfg.Routing.Load,
 		"disk":        cfg.Routing.Disk,
@@ -92,6 +95,14 @@ func TestBuildMultipleNamedChannelsOfSameType(t *testing.T) {
 		if rule == nil {
 			t.Fatalf("expected a %s route: %+v", name, cfg.Routing)
 		}
+	}
+}
+
+func assertEscalation(t *testing.T, name string, rule *RouteRule, after int, window time.Duration) {
+	t.Helper()
+
+	if rule == nil || rule.Escalate == nil || rule.Escalate.After != after || rule.Escalate.Window != window {
+		t.Fatalf("expected %s alerts to escalate after %d alerts within %s, got %+v", name, after, window, rule)
 	}
 }
 

@@ -22,9 +22,9 @@ func buildSenders(settings *config.Config) []notify.Sender {
 	return senders
 }
 
-func buildRouting(cfg config.RoutingConfig) notify.Routing {
+func buildRouting(cfg *config.RoutingConfig) notify.Routing {
 	routing := notify.Routing{Default: convertRouteRule(cfg.Default)}
-	byCategory := make(map[notify.Category]*notify.Route, 8)
+	byCategory := make(map[notify.Category]*notify.Route, 9)
 	for _, item := range []struct {
 		rule     *config.RouteRule
 		category notify.Category
@@ -36,6 +36,7 @@ func buildRouting(cfg config.RoutingConfig) notify.Routing {
 		{category: notify.CategoryOOM, rule: cfg.OOM},
 		{category: notify.CategoryStorage, rule: cfg.Storage},
 		{category: notify.CategoryReboot, rule: cfg.Reboot},
+		{category: notify.CategoryNTP, rule: cfg.NTP},
 		{category: notify.CategoryHealthcheck, rule: cfg.Healthcheck},
 	} {
 		if converted := convertRouteRule(item.rule); converted != nil {

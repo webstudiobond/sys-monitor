@@ -48,6 +48,7 @@ type fileRouting struct {
 	OOM         *fileRouteRule `json:"oom"`
 	Reboot      *fileRouteRule `json:"reboot"`
 	Storage     *fileRouteRule `json:"storage"`
+	NTP         *fileRouteRule `json:"ntp"`
 	Healthcheck *fileRouteRule `json:"healthcheck"`
 }
 
@@ -196,6 +197,7 @@ func buildRouting(raw *fileRouting, known map[string]struct{}) (RoutingConfig, e
 		{target: &cfg.OOM, src: raw.OOM, scope: "routing.oom"},
 		{target: &cfg.Reboot, src: raw.Reboot, scope: "routing.reboot", oneShot: "reboot reports"},
 		{target: &cfg.Storage, src: raw.Storage, scope: "routing.storage"},
+		{target: &cfg.NTP, src: raw.NTP, scope: "routing.ntp"},
 		{target: &cfg.Healthcheck, src: raw.Healthcheck, scope: "routing.healthcheck", oneShot: "healthchecks"},
 	} {
 		if entry.src == nil {

@@ -68,6 +68,12 @@
     "burst": "30s",
     "cooldown": "1h"
   },
+  "ntp": {
+    "enabled": false,
+    "check_interval": "5m",
+    "grace": "10m",
+    "cooldown": "1h"
+  },
   "channels": {
     "ntfy-ssh": {
       "type": "ntfy",
@@ -145,6 +151,15 @@
       "fallback": ["tg-fallback"]
     },
     "storage": {
+      "channels": ["matrix-ops"],
+      "escalate": {
+        "after": 2,
+        "window": "12h",
+        "channels": ["matrix-v12"]
+      },
+      "fallback": ["tg-fallback"]
+    },
+    "ntp": {
       "channels": ["matrix-ops"],
       "escalate": {
         "after": 2,
