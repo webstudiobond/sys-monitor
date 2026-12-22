@@ -74,28 +74,29 @@ func (c kernelConsumers) enabled() bool {
 }
 
 type environment struct {
-	loadConfig     func(context.Context) (*config.Config, error)
-	validateMounts func([]string) error
-	hiddenMounts   func([]string) ([]string, error)
-	maskedMounts   func([]string) []string
-	validateUnits  func(context.Context, []string) error
-	inodeWarnings  func([]config.DiskMountConfig) []string
-	newAudit       func(cmdexec.Runner, notify.Notifier, audit.Settings) auditRun
-	newKernel      func(cmdexec.Runner, notify.Notifier, kernel.Settings, kernelConsumers) kernelRun
-	newReboot      func(notify.Notifier, reboot.Settings) rebootRun
-	newLoad        func(cmdexec.Runner, config.LoadConfig, []string, string) loadProbe
-	newDisk        func(config.DiskConfig, string) diskProbe
-	newUnits       func(cmdexec.Runner, config.UnitsConfig, string, string) unitProbe
-	newModes       func(config.DiskConfig, string, string) modeProbe
-	newNTP         func(config.NTPConfig, string) periodicProbe
-	notify         func(context.Context, string) error
-	now            func() time.Time
-	queryClock     func(context.Context) (ntp.Status, error)
-	senders        func(*config.Config) []notify.Sender
-	runner         cmdexec.Runner
-	statePath      string
-	housekeeping   time.Duration
-	staleAfter     time.Duration
+	loadConfig       func(context.Context) (*config.Config, error)
+	validateMounts   func([]string) error
+	hiddenMounts     func([]string) ([]string, error)
+	maskedMounts     func([]string) []string
+	validateUnits    func(context.Context, []string) error
+	inodeWarnings    func([]config.DiskMountConfig) []string
+	newAudit         func(cmdexec.Runner, notify.Notifier, audit.Settings) auditRun
+	newKernel        func(cmdexec.Runner, notify.Notifier, kernel.Settings, kernelConsumers) kernelRun
+	newReboot        func(notify.Notifier, reboot.Settings) rebootRun
+	newLoad          func(cmdexec.Runner, config.LoadConfig, []string, string) loadProbe
+	newDisk          func(config.DiskConfig, string) diskProbe
+	newUnits         func(cmdexec.Runner, config.UnitsConfig, string, string) unitProbe
+	newModes         func(config.DiskConfig, string, string) modeProbe
+	newNTP           func(config.NTPConfig, string) periodicProbe
+	newPendingReboot func(config.RebootRequiredConfig, string, string) periodicProbe
+	notify           func(context.Context, string) error
+	now              func() time.Time
+	queryClock       func(context.Context) (ntp.Status, error)
+	senders          func(*config.Config) []notify.Sender
+	runner           cmdexec.Runner
+	statePath        string
+	housekeeping     time.Duration
+	staleAfter       time.Duration
 }
 
 func hostEnvironment(runner cmdexec.Runner) *environment {
@@ -107,23 +108,24 @@ func hostEnvironment(runner cmdexec.Runner) *environment {
 		validateUnits: func(ctx context.Context, units []string) error {
 			return load.ValidateWatchedUnits(ctx, runner, units)
 		},
-		inodeWarnings: load.MountsWithoutInodes,
-		newAudit:      defaultAuditMonitor,
-		newKernel:     defaultKernelMonitor,
-		newReboot:     defaultRebootMonitor,
-		newLoad:       defaultLoadMonitor,
-		newDisk:       defaultDiskMonitor,
-		newUnits:      defaultUnitMonitor,
-		newModes:      defaultMountModes,
-		newNTP:        defaultNTPMonitor,
-		notify:        sdNotify,
-		now:           time.Now,
-		queryClock:    ntp.QueryStatus,
-		senders:       buildSenders,
-		runner:        runner,
-		statePath:     audit.DefaultStatePath,
-		housekeeping:  housekeepingInterval,
-		staleAfter:    progressStaleAfter,
+		inodeWarnings:    load.MountsWithoutInodes,
+		newAudit:         defaultAuditMonitor,
+		newKernel:        defaultKernelMonitor,
+		newReboot:        defaultRebootMonitor,
+		newLoad:          defaultLoadMonitor,
+		newDisk:          defaultDiskMonitor,
+		newUnits:         defaultUnitMonitor,
+		newModes:         defaultMountModes,
+		newNTP:           defaultNTPMonitor,
+		newPendingReboot: defaultPendingRebootMonitor,
+		notify:           sdNotify,
+		now:              time.Now,
+		queryClock:       ntp.QueryStatus,
+		senders:          buildSenders,
+		runner:           runner,
+		statePath:        audit.DefaultStatePath,
+		housekeeping:     housekeepingInterval,
+		staleAfter:       progressStaleAfter,
 	}
 }
 
@@ -146,6 +148,16 @@ func defaultMountModes(settings config.DiskConfig, server, statePath string) mod
 func defaultNTPMonitor(settings config.NTPConfig, server string) periodicProbe {
 	return ntp.NewMonitor(ntp.Settings{
 		ServerName:    server,
+		CheckInterval: settings.CheckInterval,
+		Grace:         settings.Grace,
+		Cooldown:      settings.Cooldown,
+	})
+}
+
+func defaultPendingRebootMonitor(settings config.RebootRequiredConfig, server, statePath string) periodicProbe {
+	return reboot.NewPendingMonitor(reboot.PendingSettings{
+		ServerName:    server,
+		StatePath:     statePath,
 		CheckInterval: settings.CheckInterval,
 		Grace:         settings.Grace,
 		Cooldown:      settings.Cooldown,
@@ -250,6 +262,12 @@ func runDaemon(ctx context.Context, env *environment) error {
 		clockMonitor := env.newNTP(settings.NTP, settings.ServerName)
 		wg.Go(func() {
 			watchProbe(ctx, clockMonitor, dispatcher, env.now)
+		})
+	}
+	if settings.Reboot.Required.Enabled {
+		pendingReboot := env.newPendingReboot(settings.Reboot.Required, settings.ServerName, env.statePath)
+		wg.Go(func() {
+			watchProbe(ctx, pendingReboot, dispatcher, env.now)
 		})
 	}
 	wg.Go(func() {

@@ -28,20 +28,31 @@ var (
 	errCorruptState = errors.New("state file is corrupt")
 )
 
+// PendingRebootState records the last pending reboot alert so daemon restarts do not repeat it
+// within the same boot until the reminder cooldown passes or a newer kernel arrives.
+type PendingRebootState struct {
+	ReportedAt time.Time `json:"reported_at"`
+	BootID     string    `json:"boot_id"`
+	Kernel     string    `json:"kernel,omitempty"`
+	Marker     bool      `json:"marker,omitempty"`
+}
+
 // State is the durable position of monitors: Cursor points at the last fully handled SSH journal
 // entry, KernelCursor at the last fully handled kernel journal entry, SavedAt records when the
 // daemon last wrote state, FailedUnits tracks reported failure keys for watched units across
 // restarts, ReadOnlyMounts lists the mounts whose read-only state was reported and that have not
-// turned writable again, BootID names the last boot whose change was reported, and StoppedAt
-// records a clean daemon stop that no later start has cleared.
+// turned writable again, BootID names the last boot whose change was reported, StoppedAt records a
+// clean daemon stop that no later start has cleared, and RebootRequired tracks the last pending
+// reboot alert for the running boot.
 type State struct {
-	SavedAt        time.Time         `json:"saved_at"`
-	FailedUnits    map[string]string `json:"failed_units,omitempty"`
-	StoppedAt      *time.Time        `json:"stopped_at,omitempty"`
-	Cursor         string            `json:"cursor"`
-	KernelCursor   string            `json:"kernel_cursor,omitempty"`
-	BootID         string            `json:"boot_id,omitempty"`
-	ReadOnlyMounts []string          `json:"readonly_mounts,omitempty"`
+	SavedAt        time.Time           `json:"saved_at"`
+	FailedUnits    map[string]string   `json:"failed_units,omitempty"`
+	StoppedAt      *time.Time          `json:"stopped_at,omitempty"`
+	RebootRequired *PendingRebootState `json:"reboot_required,omitempty"`
+	Cursor         string              `json:"cursor"`
+	KernelCursor   string              `json:"kernel_cursor,omitempty"`
+	BootID         string              `json:"boot_id,omitempty"`
+	ReadOnlyMounts []string            `json:"readonly_mounts,omitempty"`
 }
 
 // Load reads the state stored at path; a missing directory or file yields a fresh state because a

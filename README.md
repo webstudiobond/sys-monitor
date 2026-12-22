@@ -13,7 +13,7 @@ Opens no ports. Executes two binaries, `journalctl` and `systemctl`, by absolute
 | `disk` | A mount reaches `threshold_pct` (used space) or `inode_threshold_pct` (used inodes); re-alerts after `cooldown`, on each `escalation_step_pct` rise, or on each 1% rise at 98% and above. One alert per mount covers whichever resources are over their thresholds. |
 | `units` | A watched unit enters `failed`; once per failed invocation, with the last 10 journal lines |
 | `oom` | The kernel out-of-memory killer kills a process. The first kill after a quiet period is reported in detail; kills that follow within `oom.window` are condensed into one summary |
-| `reboot` | The host booted again. Every change of the kernel boot ID is reported once, with the boot time, uptime, and the last heartbeat of the previous boot |
+| `reboot` | The host booted again (every change of the kernel boot ID, with boot time, uptime, and last heartbeat), or a reboot is pending after updates (`/run/reboot-required` or an installed kernel newer than the running one) |
 | `storage` | The kernel logs a storage or filesystem error: block I/O errors, ext4 errors and remounts to read-only, journal (JBD2) failures, or a critical device-mapper error; or a configured mount turns read-only. Kernel errors are counted per device and error class and reported in bursts; a read-only filesystem is reported once per transition |
 | `ntp` | The system clock stays unsynchronized for `ntp.grace`; re-alerts after `ntp.cooldown`, doubling up to 24 hours (or once per episode when `ntp.cooldown` is `0s`) |
 | `healthcheck` | The daemon heartbeat is over 5 minutes old or its state is unreadable; checked hourly by timer |
@@ -23,6 +23,8 @@ The `load` alert carries a one-second sample: CPU, memory, swap, disk and networ
 The `oom` alert names the victim, its memory, the memory cgroup, and the process that invoked the killer. When a service is killed, its unit usually fails too, so a `units` alert follows.
 
 The `reboot` alert knows a clean shutdown only from the daemon's own stop: systemd stops the daemon before a reboot or power-off, while a crash, kernel panic, or hypervisor reset leaves no stop behind. The title is `Reboot` after a clean stop and `Unexpected Reboot` without one. The first start records the boot ID without an alert. A report that cannot be delivered is retried after every daemon start; if the host boots again before it is delivered, only the latest boot is reported.
+
+The `Reboot Required` alert checks both `/run/reboot-required` (with `/run/reboot-required.pkgs` when present) and whether `/boot` holds a same-flavor `vmlinuz-*` image newer than `/proc/sys/kernel/osrelease` using Debian version ordering, leaving `ProtectKernelModules=yes` intact. It waits `reboot.required.grace` before the first alert, reminds every `reboot.required.cooldown` (or once per boot when `0s`), alerts again if an even newer kernel is installed, retries failed deliveries with the same message ID, and persists the last reported boot and kernel in `state.json`.
 
 The `storage` alert covers block I/O errors, ext4 errors, journal (JBD2) failures, and critical device-mapper errors such as an invalidated snapshot or a failing thin pool. A device managed by device-mapper is reported with the logical volume name it had when the error happened, so a snapshot that was removed or replaced later keeps its own. Routine kernel messages stay unnoticed: mounting or unmounting a read-only LVM snapshot, fsck advisories, and container storage warnings. The first error opens a `storage.burst` window, and everything that arrives until it closes is reported together under the title `Storage Error`. While errors keep coming, a device is summarised under the title `Storage Errors` once its `storage.cooldown` expires, and the cooldown doubles after every summary up to 24 hours. Once a device stays quiet for `storage.cooldown`, its episode ends with a closing summary.
 
@@ -40,7 +42,7 @@ The `ntp` monitor is disabled by default (`ntp.enabled: false`). It reads `NTPSy
 - Channel endpoints require HTTPS with TLS 1.3 and refuse redirects. Plain HTTP is allowed for loopback only, or anywhere with `allow_insecure_http`.
 - Tokens are redacted from errors before they reach the log. Message bodies are HTML-escaped for Telegram and Matrix. Non-printable bytes in process names, kernel messages, and journal excerpts are escaped; excerpts are capped at 10 lines and 1.5 KB. Kernel messages quoted in `storage` alerts are escaped and cut to 240 bytes, and a device name is read from `/sys/block` only for `dm-<number>` devices.
 - The systemd watchdog is pinged only while the load, SSH, and kernel journal monitors are progressing; the kernel journal monitor is required while OOM or storage monitoring is on, so systemd restarts a stalled daemon.
-- State (journal cursors, heartbeat, reported failures, reported read-only mounts, boot ID) is capped at 64 KiB, written atomically, and survives restarts.
+- State (journal cursors, heartbeat, reported failures, reported read-only mounts, boot ID, pending reboot marker) is capped at 64 KiB, written atomically, and survives restarts.
 
 ## Install
 
@@ -79,6 +81,10 @@ The package installs no config. Create `/etc/sys-monitor/config.json` for your h
 | `oom.enabled` | `true` | Reports processes killed by the kernel out-of-memory killer. |
 | `oom.window` | `15m` | Period in which kills that follow a reported one are condensed into one summary. Doubles after each busy window, up to 1 hour. `1m`–`1h`; `0s` reports every kill on its own. |
 | `reboot.enabled` | `true` | Reports every new boot of the host. |
+| `reboot.required.enabled` | `true` | Reports when a reboot is required after updates (`/run/reboot-required` or a newer installed kernel in `/boot`). |
+| `reboot.required.check_interval` | `15m` | How often pending reboot state is checked. `1m`–`24h`. |
+| `reboot.required.grace` | `1h` | Delay before the first pending reboot alert while updates complete. `0s`–`24h`. |
+| `reboot.required.cooldown` | `24h` | Reminder interval while a reboot remains pending. `1h`–`168h`; `0s` alerts once per boot. |
 | `storage.enabled` | `true` | Reports storage and filesystem errors that the kernel logs. |
 | `storage.burst` | `30s` | Period in which errors that follow the first one are collected into one report. `1s`–`5m`; `0s` reports the first error at once. |
 | `storage.cooldown` | `1h` | Minimum interval between the summaries of one device and error class. Doubles after each summary, up to 24 hours. Also how long a device must stay quiet for its episode to end. `1m`–`24h`. |

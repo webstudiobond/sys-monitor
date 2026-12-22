@@ -75,6 +75,7 @@ func runConfigValidateCmd(ctx context.Context, args []string, out, errOut io.Wri
 	writeFormatted(out, "  whitelist:      %d rule(s)\n", len(settings.Audit.Whitelist))
 	writeFormatted(out, "  oom monitoring: %s\n", formatOOM(settings.OOM))
 	writeFormatted(out, "  reboot alerts:  %s\n", formatSwitch(settings.Reboot.Enabled))
+	writeFormatted(out, "  reboot needed:  %s\n", formatRebootRequired(settings.Reboot.Required))
 	writeFormatted(out, "  storage errors: %s\n", formatStorage(settings.Storage))
 	writeFormatted(out, "  clock sync:     %s\n", formatNTP(settings.NTP))
 	for _, path := range env.maskedMounts(mountPaths(settings.Disk)) {
@@ -98,6 +99,17 @@ func warnClockSync(ctx context.Context, query func(context.Context) (ntp.Status,
 		writeFormatted(errOut, "warning: system clock is not synchronized and no NTP client is enabled on this host\n")
 	case !status.Synchronized:
 		writeFormatted(errOut, "warning: system clock is currently not synchronized\n")
+	}
+}
+
+func formatRebootRequired(settings config.RebootRequiredConfig) string {
+	switch {
+	case !settings.Enabled:
+		return formatSwitch(false)
+	case settings.Cooldown <= 0:
+		return fmt.Sprintf("on, every %s, grace %s, once per boot", settings.CheckInterval, settings.Grace)
+	default:
+		return fmt.Sprintf("on, every %s, grace %s, remind every %s", settings.CheckInterval, settings.Grace, settings.Cooldown)
 	}
 }
 

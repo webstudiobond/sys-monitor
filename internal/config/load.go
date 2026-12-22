@@ -121,6 +121,11 @@ func buildConfig(raw *fileConfig) (*Config, error) {
 		return nil, err
 	}
 
+	rebootCfg, err := buildReboot(raw.Reboot)
+	if err != nil {
+		return nil, err
+	}
+
 	channels, known, err := buildChannels(raw.Channels)
 	if err != nil {
 		return nil, err
@@ -138,7 +143,7 @@ func buildConfig(raw *fileConfig) (*Config, error) {
 		Disk:       diskCfg,
 		Units:      unitsCfg,
 		OOM:        oomCfg,
-		Reboot:     buildReboot(raw.Reboot),
+		Reboot:     rebootCfg,
 		Storage:    storageCfg,
 		NTP:        ntpCfg,
 		Routing:    routing,

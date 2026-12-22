@@ -61,7 +61,13 @@
     "window": "15m"
   },
   "reboot": {
-    "enabled": true
+    "enabled": true,
+    "required": {
+      "enabled": true,
+      "check_interval": "15m",
+      "grace": "1h",
+      "cooldown": "24h"
+    }
   },
   "storage": {
     "enabled": true,

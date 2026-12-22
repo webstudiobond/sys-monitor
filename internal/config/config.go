@@ -108,9 +108,20 @@ type OOMConfig struct {
 	Window  time.Duration
 }
 
-// RebootConfig keeps the settings of the host reboot monitor.
+// RebootRequiredConfig keeps the settings of pending reboot alerts triggered by /run/reboot-required
+// or an installed kernel newer than the running one. Grace delays the first alert while updates
+// finish; Cooldown sets the interval between reminders, or zero to alert once per boot.
+type RebootRequiredConfig struct {
+	Enabled       bool
+	CheckInterval time.Duration
+	Grace         time.Duration
+	Cooldown      time.Duration
+}
+
+// RebootConfig keeps the settings of the host reboot monitor and pending reboot reminders.
 type RebootConfig struct {
-	Enabled bool
+	Required RebootRequiredConfig
+	Enabled  bool
 }
 
 // StorageConfig keeps the settings of the storage error monitor. Burst is how long errors that

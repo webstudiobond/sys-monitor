@@ -83,6 +83,16 @@ func TestHostEnvironmentWiresNTP(t *testing.T) {
 	if env.newNTP == nil || env.queryClock == nil {
 		t.Fatal("expected the host environment to wire the clock monitor and status query")
 	}
+	pending := defaultPendingRebootMonitor(config.RebootRequiredConfig{Enabled: true, CheckInterval: 15 * time.Minute, Grace: time.Hour, Cooldown: 24 * time.Hour}, "", "")
+	if _, ok := pending.(*reboot.PendingMonitor); !ok {
+		t.Fatalf("expected the host pending reboot monitor, got %T", pending)
+	}
+	if pending.Interval() != 15*time.Minute {
+		t.Fatalf("expected the configured interval to reach the pending reboot monitor, got %s", pending.Interval())
+	}
+	if env.newPendingReboot == nil {
+		t.Fatal("expected the host environment to wire the pending reboot monitor")
+	}
 }
 
 func TestKernelConsumersForFollowsTheSwitches(t *testing.T) {
@@ -570,6 +580,52 @@ func TestRunDaemonStartsNTPMonitorOnlyWhenEnabled(t *testing.T) {
 	}
 }
 
+func TestRunDaemonStartsPendingRebootMonitorOnlyWhenEnabled(t *testing.T) {
+	t.Setenv("WATCHDOG_USEC", "")
+
+	tests := []struct {
+		name     string
+		required config.RebootRequiredConfig
+		want     bool
+	}{
+		{name: "pending reboot disabled"},
+		{
+			name:     "pending reboot enabled",
+			required: config.RebootRequiredConfig{Enabled: true, CheckInterval: 15 * time.Minute, Grace: time.Hour, Cooldown: 24 * time.Hour},
+			want:     true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			settings := testConfig()
+			settings.Reboot.Required = tc.required
+			rig := newTestRig(t, settings)
+			rig.pending.alertOn = tc.want
+			stop := rig.runUntilCanceled(t)
+
+			if !tc.want {
+				rig.notify.await(t, "READY=1")
+				rig.sender.expectSilence(t)
+				if rig.pending.checks.Load() != 0 {
+					t.Fatalf("expected the pending reboot monitor not to run while disabled, got %d checks", rig.pending.checks.Load())
+				}
+				stop(t)
+				return
+			}
+
+			message := rig.sender.await(t)
+			if message.Category != notify.CategoryReboot || message.Title != "🔁 Reboot Required: srv" {
+				t.Fatalf("expected a pending reboot alert, got %+v", message)
+			}
+			if rig.pending.server != testServerName || rig.pending.statePath != rig.env.statePath || rig.pending.settings != tc.required {
+				t.Fatalf("unexpected pending reboot monitor wiring: %+v", rig.pending)
+			}
+			stop(t)
+		})
+	}
+}
+
 func TestRunDaemonLeavesHiddenMountsOutOfEveryMonitor(t *testing.T) {
 	t.Setenv("WATCHDOG_USEC", "")
 
@@ -761,6 +817,10 @@ func TestWatchProbeChecksImmediatelyAndOnEveryTick(t *testing.T) {
 		}},
 		{name: "clock synchronization", create: func(interval time.Duration) (periodicProbe, *atomic.Int32) {
 			probe := &fakeNTPProbe{interval: interval}
+			return probe, &probe.checks
+		}},
+		{name: "reboot required", create: func(interval time.Duration) (periodicProbe, *atomic.Int32) {
+			probe := &fakePendingRebootProbe{interval: interval}
 			return probe, &probe.checks
 		}},
 	}

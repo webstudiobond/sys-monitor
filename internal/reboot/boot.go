@@ -14,6 +14,7 @@ import (
 const (
 	procDirectory    = "/proc"
 	bootIDFile       = "sys/kernel/random/boot_id"
+	osReleaseFile    = "sys/kernel/osrelease"
 	uptimeFile       = "uptime"
 	procLimit        = 4096
 	nanosecondDigits = 9
@@ -59,6 +60,10 @@ func readRunning(root *os.Root) (boot, error) {
 		current.uptime, current.hasUptime = parseUptime(text)
 	}
 	return current, nil
+}
+
+func readOSRelease(root *os.Root) (string, error) {
+	return readProcValue(root, osReleaseFile)
 }
 
 func readProcValue(root *os.Root, name string) (string, error) {

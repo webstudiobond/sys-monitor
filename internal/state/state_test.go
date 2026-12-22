@@ -17,19 +17,27 @@ import (
 
 var stoppedFixture = time.Date(2026, time.March, 4, 5, 5, 0, 0, time.UTC)
 
+var pendingFixture = PendingRebootState{
+	ReportedAt: time.Date(2026, time.March, 4, 5, 4, 0, 0, time.UTC),
+	BootID:     "11111111-2222-4333-8444-555555555555",
+	Kernel:     "7.0.0-56-generic",
+	Marker:     true,
+}
+
 var savedFixture = State{
 	Cursor:         "s=5f1a;i=4c2;b=9d3;m=1a2;t=5e7;x=3c4",
 	KernelCursor:   "s=2b7c;i=9e1;b=4d6",
 	BootID:         "11111111-2222-4333-8444-555555555555",
 	SavedAt:        time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC),
 	StoppedAt:      &stoppedFixture,
+	RebootRequired: &pendingFixture,
 	FailedUnits:    map[string]string{"bro-full.service": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
 	ReadOnlyMounts: []string{"/", "/srv/data"},
 }
 
 func isZeroState(current *State) bool {
 	return current.Cursor == "" && current.KernelCursor == "" && current.BootID == "" && current.StoppedAt == nil &&
-		current.SavedAt.IsZero() && len(current.FailedUnits) == 0 && len(current.ReadOnlyMounts) == 0
+		current.RebootRequired == nil && current.SavedAt.IsZero() && len(current.FailedUnits) == 0 && len(current.ReadOnlyMounts) == 0
 }
 
 func TestLoadYieldsFreshStateWithoutFile(t *testing.T) {
@@ -52,7 +60,9 @@ func TestSaveThenLoadRoundTrip(t *testing.T) {
 	current, err := Load(path)
 	if err != nil || !current.SavedAt.Equal(savedFixture.SavedAt) || current.Cursor != savedFixture.Cursor ||
 		current.KernelCursor != savedFixture.KernelCursor || current.BootID != savedFixture.BootID ||
-		current.StoppedAt == nil || !current.StoppedAt.Equal(*savedFixture.StoppedAt) || !maps.Equal(current.FailedUnits, savedFixture.FailedUnits) ||
+		current.StoppedAt == nil || !current.StoppedAt.Equal(*savedFixture.StoppedAt) ||
+		current.RebootRequired == nil || *current.RebootRequired != *savedFixture.RebootRequired ||
+		!maps.Equal(current.FailedUnits, savedFixture.FailedUnits) ||
 		!slices.Equal(current.ReadOnlyMounts, savedFixture.ReadOnlyMounts) {
 		t.Fatalf("expected %+v, got %+v, %v", savedFixture, current, err)
 	}
@@ -101,7 +111,7 @@ func TestSaveOmitsUnsetBootRecords(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read state: %v", err)
 	}
-	if text := string(data); strings.Contains(text, "boot_id") || strings.Contains(text, "stopped_at") {
+	if text := string(data); strings.Contains(text, "boot_id") || strings.Contains(text, "stopped_at") || strings.Contains(text, "reboot_required") {
 		t.Fatalf("expected unset boot records to stay out of the state, got %s", text)
 	}
 }
@@ -306,6 +316,35 @@ func TestUpdatePreservesUntouchedFields(t *testing.T) {
 	}
 	if len(current.FailedUnits) != 0 {
 		t.Fatalf("expected the cleared failed units to stay cleared, got %+v", current.FailedUnits)
+	}
+}
+
+func TestUpdatePreservesAndClearsPendingReboot(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := Update(path, func(current *State) {
+		current.RebootRequired = &pendingFixture
+	}); err != nil {
+		t.Fatalf("set pending reboot: %v", err)
+	}
+	if err := Update(path, func(current *State) {
+		current.Cursor = "after-pending"
+	}); err != nil {
+		t.Fatalf("update cursor: %v", err)
+	}
+	loaded, err := Load(path)
+	if err != nil || loaded.RebootRequired == nil || *loaded.RebootRequired != pendingFixture {
+		t.Fatalf("expected RebootRequired to be preserved, got %+v, %v", loaded.RebootRequired, err)
+	}
+	if clearErr := Update(path, func(current *State) {
+		current.RebootRequired = nil
+	}); clearErr != nil {
+		t.Fatalf("clear pending reboot: %v", clearErr)
+	}
+	cleared, err := Load(path)
+	if err != nil || cleared.RebootRequired != nil {
+		t.Fatalf("expected RebootRequired to be cleared, got %+v, %v", cleared.RebootRequired, err)
 	}
 }
 

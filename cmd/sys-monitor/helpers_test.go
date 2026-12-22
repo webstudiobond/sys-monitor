@@ -123,6 +123,29 @@ type fakeNTPProbe struct {
 	alertOn  bool
 }
 
+type fakePendingRebootProbe struct {
+	server    string
+	statePath string
+	settings  config.RebootRequiredConfig
+	interval  time.Duration
+	checks    atomic.Int32
+	alertOn   bool
+}
+
+func (p *fakePendingRebootProbe) Interval() time.Duration {
+	return p.interval
+}
+
+func (p *fakePendingRebootProbe) Check(ctx context.Context, notifier notify.Notifier, _ time.Time) {
+	p.checks.Add(1)
+	if !p.alertOn || notifier == nil {
+		return
+	}
+	if err := notifier.Send(ctx, notify.Message{Category: notify.CategoryReboot, Title: "🔁 Reboot Required: " + p.server, Body: "Installed Kernel: 7.0.0-56-generic"}); err != nil {
+		return
+	}
+}
+
 func (p *fakeNTPProbe) Interval() time.Duration {
 	return p.interval
 }
@@ -393,32 +416,34 @@ func (r *notifyRecorder) await(t *testing.T, want string) {
 }
 
 type testRig struct {
-	env    *environment
-	load   *fakeLoadProbe
-	disk   *fakeDiskProbe
-	units  *fakeUnitProbe
-	modes  *fakeModeProbe
-	ntp    *fakeNTPProbe
-	audit  *fakeAuditRun
-	kernel *fakeKernelRun
-	reboot *fakeRebootRun
-	notify *notifyRecorder
-	sender *recordingSender
+	env     *environment
+	load    *fakeLoadProbe
+	disk    *fakeDiskProbe
+	units   *fakeUnitProbe
+	modes   *fakeModeProbe
+	ntp     *fakeNTPProbe
+	pending *fakePendingRebootProbe
+	audit   *fakeAuditRun
+	kernel  *fakeKernelRun
+	reboot  *fakeRebootRun
+	notify  *notifyRecorder
+	sender  *recordingSender
 }
 
 func newTestRig(t *testing.T, settings *config.Config) *testRig {
 	t.Helper()
 
 	rig := &testRig{
-		load:   &fakeLoadProbe{interval: 5 * time.Millisecond},
-		disk:   &fakeDiskProbe{interval: 5 * time.Millisecond},
-		units:  &fakeUnitProbe{interval: 5 * time.Millisecond},
-		modes:  &fakeModeProbe{interval: 5 * time.Millisecond},
-		ntp:    &fakeNTPProbe{interval: 5 * time.Millisecond},
-		audit:  &fakeAuditRun{started: make(chan struct{}), progress: true},
-		kernel: &fakeKernelRun{started: make(chan struct{}), progress: true},
-		notify: newNotifyRecorder(),
-		sender: newRecordingSender(),
+		load:    &fakeLoadProbe{interval: 5 * time.Millisecond},
+		disk:    &fakeDiskProbe{interval: 5 * time.Millisecond},
+		units:   &fakeUnitProbe{interval: 5 * time.Millisecond},
+		modes:   &fakeModeProbe{interval: 5 * time.Millisecond},
+		ntp:     &fakeNTPProbe{interval: 5 * time.Millisecond},
+		pending: &fakePendingRebootProbe{interval: 5 * time.Millisecond},
+		audit:   &fakeAuditRun{started: make(chan struct{}), progress: true},
+		kernel:  &fakeKernelRun{started: make(chan struct{}), progress: true},
+		notify:  newNotifyRecorder(),
+		sender:  newRecordingSender(),
 	}
 	rig.reboot = &fakeRebootRun{started: make(chan struct{}), monitors: rig.audit.started}
 	rig.env = &environment{
@@ -497,6 +522,12 @@ func newTestRig(t *testing.T, settings *config.Config) *testRig {
 			rig.ntp.settings = current
 			rig.ntp.server = server
 			return rig.ntp
+		},
+		newPendingReboot: func(current config.RebootRequiredConfig, server, statePath string) periodicProbe {
+			rig.pending.settings = current
+			rig.pending.server = server
+			rig.pending.statePath = statePath
+			return rig.pending
 		},
 		notify: rig.notify.notify,
 		now:    time.Now,

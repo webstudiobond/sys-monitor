@@ -42,6 +42,7 @@ func TestRunConfigCmdSummarizesConfiguration(t *testing.T) {
   whitelist:      1 rule(s)
   oom monitoring: on, window 15m0s
   reboot alerts:  on
+  reboot needed:  off
   storage errors: on, burst 30s, cooldown 1h0m0s
   clock sync:     off
 `,
@@ -64,6 +65,7 @@ func TestRunConfigCmdSummarizesConfiguration(t *testing.T) {
   whitelist:      1 rule(s)
   oom monitoring: on, window 15m0s
   reboot alerts:  on
+  reboot needed:  off
   storage errors: on, burst 30s, cooldown 1h0m0s
   clock sync:     off
 `,
@@ -146,6 +148,45 @@ func TestRunConfigCmdReportsDisabledRebootReports(t *testing.T) {
 	})
 	if !strings.Contains(got, "  reboot alerts:  off\n") {
 		t.Fatalf("expected reboot reports to be reported as off, got %q", got)
+	}
+}
+
+func TestRunConfigCmdSummarisesRebootRequired(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		want     string
+		required config.RebootRequiredConfig
+	}{
+		{name: "reboot required off", want: "  reboot needed:  off\n"},
+		{
+			name:     "with reminder cooldown",
+			want:     "  reboot needed:  on, every 15m0s, grace 1h0m0s, remind every 24h0m0s\n",
+			required: config.RebootRequiredConfig{Enabled: true, CheckInterval: 15 * time.Minute, Grace: time.Hour, Cooldown: 24 * time.Hour},
+		},
+		{
+			name:     "once per boot",
+			want:     "  reboot needed:  on, every 30m0s, grace 0s, once per boot\n",
+			required: config.RebootRequiredConfig{Enabled: true, CheckInterval: 30 * time.Minute},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			settings := testConfig()
+			settings.Reboot.Required = tc.required
+			rig := newTestRig(t, settings)
+
+			got := captureOutput(t, func(out io.Writer) error {
+				return runConfigValidateCmd(t.Context(), nil, out, io.Discard, rig.env)
+			})
+			if !strings.Contains(got, tc.want) {
+				t.Fatalf("expected the summary to contain %q, got %q", tc.want, got)
+			}
+		})
 	}
 }
 
