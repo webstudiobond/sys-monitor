@@ -11,7 +11,7 @@ Opens no ports. Executes two binaries, `journalctl` and `systemctl`, by absolute
 | `audit` | `sshd` accepts a login that no whitelist rule matches |
 | `load` | The 1-minute load average exceeds `threshold`, confirmed by Pressure Stall Information (PSI) when the kernel exposes it |
 | `disk` | A mount reaches `threshold_pct` (used space) or `inode_threshold_pct` (used inodes); re-alerts after `cooldown`, on each `escalation_step_pct` rise, or on each 1% rise at 98% and above. One alert per mount covers whichever resources are over their thresholds. |
-| `units` | A watched unit enters `failed`; once per failed invocation, with the last 10 journal lines |
+| `units` | A watched unit enters `failed` (once per failed invocation, with the last 10 journal lines), or a watched service restarts at least `units.restarts.threshold` times within `units.restarts.window` (`Unit Restarting`) |
 | `oom` | The kernel out-of-memory killer kills a process. The first kill after a quiet period is reported in detail; kills that follow within `oom.window` are condensed into one summary |
 | `reboot` | The host booted again (every change of the kernel boot ID, with boot time, uptime, and last heartbeat), or a reboot is pending after updates (`/run/reboot-required` or an installed kernel newer than the running one) |
 | `storage` | The kernel logs a storage or filesystem error: block I/O errors, ext4 errors and remounts to read-only, journal (JBD2) failures, or a critical device-mapper error; or a configured mount turns read-only. Kernel errors are counted per device and error class and reported in bursts; a read-only filesystem is reported once per transition |
@@ -21,6 +21,8 @@ Opens no ports. Executes two binaries, `journalctl` and `systemctl`, by absolute
 The `load` alert carries a one-second sample: CPU, memory, swap, disk and network throughput, filesystem usage, PSI, and the top five processes. Repeated `load` alerts back off from `cooldown` to 15 minutes.
 
 The `oom` alert names the victim, its memory, the memory cgroup, and the process that invoked the killer. When a service is killed, its unit usually fails too, so a `units` alert follows.
+
+Restart-loop detection reads `NRestarts` in the same `systemctl show` poll used for watched units (non-service units without `NRestarts` are skipped). The first poll records a baseline, counter resets update it silently, and a `Unit Restarting` alert fires with the last 10 journal lines (`journalctl --unit=...`) once restarts within `units.restarts.window` reach `units.restarts.threshold`. Cooldown starts at `units.restarts.cooldown`, doubles up to 24 hours while restarts continue, and resets after a quiet window. Tracking stays in memory only.
 
 The `reboot` alert knows a clean shutdown only from the daemon's own stop: systemd stops the daemon before a reboot or power-off, while a crash, kernel panic, or hypervisor reset leaves no stop behind. The title is `Reboot` after a clean stop and `Unexpected Reboot` without one. The first start records the boot ID without an alert. A report that cannot be delivered is retried after every daemon start; if the host boots again before it is delivered, only the latest boot is reported.
 
@@ -78,6 +80,10 @@ The package installs no config. Create `/etc/sys-monitor/config.json` for your h
 | `disk.read_only.check_interval` | `30s` | How often the superblock of every configured mount is inspected. `10s`–`1h`. |
 | `units.watch` | off | systemd units polled for the `failed` state. Up to 32 names; omit the `units` block to disable unit monitoring. |
 | `units.check_interval` | `1m` | How often watched units are polled. Minimum `15s`. |
+| `units.restarts.enabled` | `true` | Reports watched services caught in a restart loop via `NRestarts`. |
+| `units.restarts.threshold` | `3` | Minimum number of restarts within `units.restarts.window` that triggers an alert. `2`–`100`. |
+| `units.restarts.window` | `15m` | Sliding window over which restarts are counted. `1m`–`24h`. |
+| `units.restarts.cooldown` | `1h` | Minimum interval between repeat restart-loop alerts; doubles up to 24 hours while the loop persists. `5m`–`24h`. |
 | `oom.enabled` | `true` | Reports processes killed by the kernel out-of-memory killer. |
 | `oom.window` | `15m` | Period in which kills that follow a reported one are condensed into one summary. Doubles after each busy window, up to 1 hour. `1m`–`1h`; `0s` reports every kill on its own. |
 | `reboot.enabled` | `true` | Reports every new boot of the host. |

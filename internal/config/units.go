@@ -10,10 +10,19 @@ import (
 )
 
 const (
-	defaultUnitsCheckInterval = time.Minute
-	minUnitsCheckInterval     = 15 * time.Second
-	maxWatchedUnits           = 32
-	maxUnitNameLength         = 256
+	defaultUnitsCheckInterval   = time.Minute
+	minUnitsCheckInterval       = 15 * time.Second
+	maxWatchedUnits             = 32
+	maxUnitNameLength           = 256
+	defaultUnitRestartThreshold = 3
+	minUnitRestartThreshold     = 2
+	maxUnitRestartThreshold     = 100
+	defaultUnitRestartWindow    = 15 * time.Minute
+	minUnitRestartWindow        = time.Minute
+	maxUnitRestartWindow        = 24 * time.Hour
+	defaultUnitRestartCooldown  = time.Hour
+	minUnitRestartCooldown      = 5 * time.Minute
+	maxUnitRestartCooldown      = 24 * time.Hour
 )
 
 var (
@@ -33,8 +42,25 @@ var (
 )
 
 type fileUnits struct {
-	CheckInterval string   `json:"check_interval"`
-	Watch         []string `json:"watch"`
+	Restarts      *fileUnitRestarts `json:"restarts"`
+	CheckInterval string            `json:"check_interval"`
+	Watch         []string          `json:"watch"`
+}
+
+type fileUnitRestarts struct {
+	Enabled   *bool  `json:"enabled"`
+	Threshold *int   `json:"threshold"`
+	Window    string `json:"window"`
+	Cooldown  string `json:"cooldown"`
+}
+
+func defaultUnitRestarts() UnitRestartsConfig {
+	return UnitRestartsConfig{
+		Enabled:   true,
+		Threshold: defaultUnitRestartThreshold,
+		Window:    defaultUnitRestartWindow,
+		Cooldown:  defaultUnitRestartCooldown,
+	}
 }
 
 func buildUnits(raw *fileUnits) (UnitsConfig, error) {
@@ -50,11 +76,57 @@ func buildUnits(raw *fileUnits) (UnitsConfig, error) {
 	if err != nil {
 		return UnitsConfig{}, err
 	}
+	restarts, err := buildUnitRestarts(raw.Restarts)
+	if err != nil {
+		return UnitsConfig{}, err
+	}
 
 	return UnitsConfig{
 		Watch:         watch,
 		CheckInterval: interval,
+		Restarts:      restarts,
 	}, nil
+}
+
+func buildUnitRestarts(raw *fileUnitRestarts) (UnitRestartsConfig, error) {
+	if raw == nil {
+		return defaultUnitRestarts(), nil
+	}
+	threshold := defaultUnitRestartThreshold
+	if raw.Threshold != nil {
+		if *raw.Threshold < minUnitRestartThreshold || *raw.Threshold > maxUnitRestartThreshold {
+			return UnitRestartsConfig{}, fmt.Errorf("units.restarts.threshold must be between %d and %d", minUnitRestartThreshold, maxUnitRestartThreshold)
+		}
+		threshold = *raw.Threshold
+	}
+	window, err := parseUnitRestartDuration(raw.Window, "units.restarts.window", defaultUnitRestartWindow, minUnitRestartWindow, maxUnitRestartWindow)
+	if err != nil {
+		return UnitRestartsConfig{}, err
+	}
+	cooldown, err := parseUnitRestartDuration(raw.Cooldown, "units.restarts.cooldown", defaultUnitRestartCooldown, minUnitRestartCooldown, maxUnitRestartCooldown)
+	if err != nil {
+		return UnitRestartsConfig{}, err
+	}
+	return UnitRestartsConfig{
+		Enabled:   raw.Enabled == nil || *raw.Enabled,
+		Threshold: threshold,
+		Window:    window,
+		Cooldown:  cooldown,
+	}, nil
+}
+
+func parseUnitRestartDuration(raw, field string, fallback, low, high time.Duration) (time.Duration, error) {
+	if raw == "" {
+		return fallback, nil
+	}
+	parsed, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", field, err)
+	}
+	if parsed < low || parsed > high {
+		return 0, fmt.Errorf("%s must be between %s and %s", field, low, high)
+	}
+	return parsed, nil
 }
 
 func parseUnitsCheckInterval(raw string) (time.Duration, error) {

@@ -49,10 +49,20 @@ type Config struct {
 	NTP        NTPConfig
 }
 
-// UnitsConfig keeps the settings of watched systemd unit failure monitoring.
+// UnitRestartsConfig keeps the settings for detecting repeated systemd unit restarts (crash-loops)
+// via NRestarts within a sliding window.
+type UnitRestartsConfig struct {
+	Enabled   bool
+	Threshold int
+	Window    time.Duration
+	Cooldown  time.Duration
+}
+
+// UnitsConfig keeps the settings of watched systemd unit failure and restart-loop monitoring.
 type UnitsConfig struct {
 	Watch         []string
 	CheckInterval time.Duration
+	Restarts      UnitRestartsConfig
 }
 
 // DiskConfig keeps the settings of filesystem usage display, low-space alerting, and read-only

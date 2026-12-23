@@ -54,7 +54,13 @@
     "watch": [
       "bro-full.service",
       "docker.service"
-    ]
+    ],
+    "restarts": {
+      "enabled": true,
+      "threshold": 3,
+      "window": "15m",
+      "cooldown": "1h"
+    }
   },
   "oom": {
     "enabled": true,

@@ -40,6 +40,77 @@ func TestLoadFileParsesUnitsConfig(t *testing.T) {
 	if !slices.Equal(cfg.Units.Watch, want) {
 		t.Fatalf("expected watched units %q, got %q", want, cfg.Units.Watch)
 	}
+	if cfg.Units.Restarts != defaultUnitRestarts() {
+		t.Fatalf("expected default restart settings %+v, got %+v", defaultUnitRestarts(), cfg.Units.Restarts)
+	}
+}
+
+func TestBuildUnitRestartsOverridesAndValidation(t *testing.T) {
+	t.Parallel()
+
+	disabled := false
+	low := 2
+	high := 100
+	valid := []struct {
+		raw  fileUnitRestarts
+		name string
+		want UnitRestartsConfig
+	}{
+		{
+			name: "explicitly disabled",
+			raw:  fileUnitRestarts{Enabled: &disabled},
+			want: UnitRestartsConfig{Threshold: 3, Window: 15 * time.Minute, Cooldown: time.Hour},
+		},
+		{
+			name: "minimum bounds",
+			raw:  fileUnitRestarts{Threshold: &low, Window: "2m", Cooldown: "6m"},
+			want: UnitRestartsConfig{Enabled: true, Threshold: 2, Window: 2 * time.Minute, Cooldown: 6 * time.Minute},
+		},
+		{
+			name: "maximum threshold and custom windows",
+			raw:  fileUnitRestarts{Threshold: &high, Window: "22h", Cooldown: "14h"},
+			want: UnitRestartsConfig{Enabled: true, Threshold: 100, Window: 22 * time.Hour, Cooldown: 14 * time.Hour},
+		},
+	}
+
+	for _, tc := range valid {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := buildUnitRestarts(&tc.raw)
+			if err != nil || got != tc.want {
+				t.Fatalf("expected %+v, got %+v, %v", tc.want, got, err)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name     string
+		restarts string
+		wantErr  string
+	}{
+		{name: "threshold too low", restarts: `"threshold": 1`, wantErr: "units.restarts.threshold must be between"},
+		{name: "threshold too high", restarts: `"threshold": 101`, wantErr: "units.restarts.threshold must be between"},
+		{name: "window malformed", restarts: `"window": "soon"`, wantErr: "units.restarts.window:"},
+		{name: "window too short", restarts: `"window": "45s"`, wantErr: "units.restarts.window must be between"},
+		{name: "window too long", restarts: `"window": "26h"`, wantErr: "units.restarts.window must be between"},
+		{name: "cooldown malformed", restarts: `"cooldown": "later"`, wantErr: "units.restarts.cooldown:"},
+		{name: "cooldown too short", restarts: `"cooldown": "4m"`, wantErr: "units.restarts.cooldown must be between"},
+		{name: "cooldown too long", restarts: `"cooldown": "27h"`, wantErr: "units.restarts.cooldown must be between"},
+		{name: "unknown restart field", restarts: `"burst": "5m"`, wantErr: `unknown field "burst"`},
+	}
+
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			doc := mutateConfig(t, `"load": {`, `"units": {"watch": ["restarts-svc.service"], "restarts": {`+tc.restarts+`}}, "load": {`)
+			_, err := loadFromDir(t.Context(), writeTrustedConfig(t, doc))
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
 }
 
 func TestLoadFileRejectsInvalidUnitsConfig(t *testing.T) {

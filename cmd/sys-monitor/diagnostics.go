@@ -71,6 +71,7 @@ func runConfigValidateCmd(ctx context.Context, args []string, out, errOut io.Wri
 	writeFormatted(out, "  disk mounts:    %s\n", formatDiskMounts(settings.Disk))
 	writeFormatted(out, "  read-only fs:   %s\n", formatReadOnly(settings.Disk.ReadOnly))
 	writeFormatted(out, "  watched units:  %s\n", formatWatchedUnits(settings.Units))
+	writeFormatted(out, "  unit restarts:  %s\n", formatUnitRestarts(settings.Units))
 	writeFormatted(out, "  repeat window:  %s\n", formatWindow(settings.Audit.RepeatWindow))
 	writeFormatted(out, "  whitelist:      %d rule(s)\n", len(settings.Audit.Whitelist))
 	writeFormatted(out, "  oom monitoring: %s\n", formatOOM(settings.OOM))
@@ -158,6 +159,13 @@ func formatReadOnly(settings config.ReadOnlyConfig) string {
 		return formatSwitch(false)
 	}
 	return "on, every " + settings.CheckInterval.String()
+}
+
+func formatUnitRestarts(units config.UnitsConfig) string {
+	if len(units.Watch) == 0 || !units.Restarts.Enabled {
+		return formatSwitch(false)
+	}
+	return fmt.Sprintf("on, >=%d in %s, cooldown %s", units.Restarts.Threshold, units.Restarts.Window, units.Restarts.Cooldown)
 }
 
 func formatWatchedUnits(units config.UnitsConfig) string {

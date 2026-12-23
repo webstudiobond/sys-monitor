@@ -38,6 +38,7 @@ func TestRunConfigCmdSummarizesConfiguration(t *testing.T) {
   disk mounts:    / (display only)
   read-only fs:   on, every 30s
   watched units:  none
+  unit restarts:  off
   repeat window:  10m0s
   whitelist:      1 rule(s)
   oom monitoring: on, window 15m0s
@@ -61,6 +62,7 @@ func TestRunConfigCmdSummarizesConfiguration(t *testing.T) {
   disk mounts:    / (>=85%), /boot/efi (inodes >=95%)
   read-only fs:   on, every 30s
   watched units:  none
+  unit restarts:  off
   repeat window:  10m0s
   whitelist:      1 rule(s)
   oom monitoring: on, window 15m0s
@@ -148,6 +150,45 @@ func TestRunConfigCmdReportsDisabledRebootReports(t *testing.T) {
 	})
 	if !strings.Contains(got, "  reboot alerts:  off\n") {
 		t.Fatalf("expected reboot reports to be reported as off, got %q", got)
+	}
+}
+
+func TestRunConfigCmdSummarisesUnitRestarts(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		want  string
+		units config.UnitsConfig
+	}{
+		{name: "no watched units", want: "  unit restarts:  off\n"},
+		{
+			name:  "restarts disabled",
+			want:  "  unit restarts:  off\n",
+			units: config.UnitsConfig{Watch: []string{"app.service"}, Restarts: config.UnitRestartsConfig{Threshold: 3, Window: 15 * time.Minute, Cooldown: time.Hour}},
+		},
+		{
+			name:  "restarts enabled",
+			want:  "  unit restarts:  on, >=3 in 15m0s, cooldown 1h0m0s\n",
+			units: config.UnitsConfig{Watch: []string{"app.service"}, Restarts: config.UnitRestartsConfig{Enabled: true, Threshold: 3, Window: 15 * time.Minute, Cooldown: time.Hour}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			settings := testConfig()
+			settings.Units = tc.units
+			rig := newTestRig(t, settings)
+
+			got := captureOutput(t, func(out io.Writer) error {
+				return runConfigValidateCmd(t.Context(), nil, out, io.Discard, rig.env)
+			})
+			if !strings.Contains(got, tc.want) {
+				t.Fatalf("expected the summary to contain %q, got %q", tc.want, got)
+			}
+		})
 	}
 }
 

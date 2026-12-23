@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,7 +25,7 @@ const (
 	maxUnitLineBytes   = 300
 	minInvocationIDLen = 16
 	maxInvocationIDLen = 64
-	unitShowProperties = "LoadState,ActiveState,SubState,Result,ExecMainStatus,InvocationID,StateChangeTimestamp"
+	unitShowProperties = "LoadState,ActiveState,SubState,Result,ExecMainStatus,InvocationID,StateChangeTimestamp,NRestarts"
 )
 
 type unitStatus struct {
@@ -36,6 +37,8 @@ type unitStatus struct {
 	execMainStatus       string
 	invocationID         string
 	stateChangeTimestamp string
+	restarts             uint64
+	hasRestarts          bool
 }
 
 // ValidateWatchedUnits verifies on Linux that every configured unit exists in systemd.
@@ -69,6 +72,7 @@ type UnitMonitor struct {
 	runner    cmdexec.Runner
 	reported  map[string]string
 	watchSet  map[string]struct{}
+	restarts  *restartTracker
 	server    string
 	statePath string
 	units     []string
@@ -88,6 +92,7 @@ func NewUnitMonitor(runner cmdexec.Runner, settings config.UnitsConfig, serverNa
 		runner:    runner,
 		reported:  make(map[string]string),
 		watchSet:  watchSet,
+		restarts:  newRestartTracker(settings.Restarts, len(units)),
 		units:     units,
 		server:    serverName,
 		statePath: statePath,
@@ -132,12 +137,17 @@ func (m *UnitMonitor) checkOne(ctx context.Context, notifier notify.Notifier, un
 		return false
 	}
 
+	recent, shouldAlert := m.restarts.observe(unit, status.restarts, status.hasRestarts, now)
 	if status.activeState != "failed" {
+		dirty := false
 		if _, had := m.reported[unit]; had {
 			delete(m.reported, unit)
-			return true
+			dirty = true
 		}
-		return false
+		if shouldAlert {
+			m.reportRestartLoop(ctx, notifier, &status, recent, now)
+		}
+		return dirty
 	}
 
 	key := unitFailureKey(&status)
@@ -201,6 +211,7 @@ func (m *UnitMonitor) inspectUnit(ctx context.Context, unit string) (unitStatus,
 		return unitStatus{}, err
 	}
 
+	restarts, hasRestarts := parseRestartCount(props["NRestarts"])
 	return unitStatus{
 		unit:                 unit,
 		loadState:            props["LoadState"],
@@ -210,7 +221,20 @@ func (m *UnitMonitor) inspectUnit(ctx context.Context, unit string) (unitStatus,
 		execMainStatus:       props["ExecMainStatus"],
 		invocationID:         props["InvocationID"],
 		stateChangeTimestamp: props["StateChangeTimestamp"],
+		restarts:             restarts,
+		hasRestarts:          hasRestarts,
 	}, nil
+}
+
+func parseRestartCount(raw string) (uint64, bool) {
+	if raw == "" {
+		return 0, false
+	}
+	value, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return value, true
 }
 
 func showUnitProperties(ctx context.Context, runner cmdexec.Runner, properties, unit string) (map[string]string, error) {
@@ -227,22 +251,30 @@ func showUnitProperties(ctx context.Context, runner cmdexec.Runner, properties, 
 	return parseUnitProperties(output), nil
 }
 
-func (m *UnitMonitor) fetchUnitLogs(ctx context.Context, unit, invocationID string) string {
-	if !isValidInvocationID(invocationID) {
-		return ""
-	}
+func (m *UnitMonitor) fetchJournalExcerpt(ctx context.Context, filter string) (string, error) {
 	callCtx, cancel := context.WithTimeout(ctx, unitCommandTimeout)
 	defer cancel()
 
 	output, err := m.runner.Output(callCtx, &cmdexec.Spec{
 		Name: cmdexec.BinJournalctl,
-		Args: []string{"_SYSTEMD_INVOCATION_ID=" + invocationID, "-n", unitLogLines, noPagerFlag, "--output=cat"},
+		Args: []string{filter, "-n", unitLogLines, noPagerFlag, "--output=cat"},
 	})
+	if err != nil {
+		return "", fmt.Errorf("journalctl %s: %w", filter, err)
+	}
+	return sanitizeUnitLogs(output), nil
+}
+
+func (m *UnitMonitor) fetchUnitLogs(ctx context.Context, unit, invocationID string) string {
+	if !isValidInvocationID(invocationID) {
+		return ""
+	}
+	logs, err := m.fetchJournalExcerpt(ctx, "_SYSTEMD_INVOCATION_ID="+invocationID)
 	if err != nil {
 		slog.Warn("unit failure logs could not be read", "unit", unit, "invocation_id", invocationID, "error", err)
 		return ""
 	}
-	return sanitizeUnitLogs(output)
+	return logs
 }
 
 func parseUnitProperties(output []byte) map[string]string {
@@ -307,30 +339,41 @@ func sanitizeUnitLogs(output []byte) string {
 	return body.String()
 }
 
-func unitFailedMessage(server string, status *unitStatus, logs string, now time.Time) notify.Message {
+func formatUnitState(status *unitStatus) string {
 	stateText := printable.Text(status.activeState)
 	if status.subState != "" {
 		stateText += " (" + printable.Text(status.subState) + ")"
 	}
+	return stateText
+}
 
+func formatUnitResult(status *unitStatus, fallback string) string {
 	resultText := printable.Text(status.result)
 	if resultText == "" {
-		resultText = "unknown"
+		resultText = fallback
 	}
 	if status.execMainStatus != "" && status.execMainStatus != "0" {
 		resultText += ", exit code " + printable.Text(status.execMainStatus)
 	}
+	return resultText
+}
 
+func appendUnitLogs(body *strings.Builder, logs string) {
+	if logs == "" {
+		return
+	}
+	body.WriteString("\n\nRecent Logs:\n")
+	body.WriteString(logs)
+}
+
+func unitFailedMessage(server string, status *unitStatus, logs string, now time.Time) notify.Message {
 	var body strings.Builder
 	fmt.Fprintf(&body, "Time: %s\nUnit: %s\nState: %s\nResult: %s",
-		now.Format(time.DateTime), printable.Text(status.unit), stateText, resultText)
+		now.Format(time.DateTime), printable.Text(status.unit), formatUnitState(status), formatUnitResult(status, "unknown"))
 	if status.stateChangeTimestamp != "" {
 		fmt.Fprintf(&body, "\nFailed At: %s", printable.Text(status.stateChangeTimestamp))
 	}
-	if logs != "" {
-		body.WriteString("\n\nRecent Logs:\n")
-		body.WriteString(logs)
-	}
+	appendUnitLogs(&body, logs)
 
 	return notify.Message{
 		Category: notify.CategoryUnits,
