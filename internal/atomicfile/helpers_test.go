@@ -16,6 +16,7 @@ var (
 	errSimulatedSync   = errors.New("simulated sync failure")
 	errSimulatedRemove = errors.New("simulated remove failure")
 	errSimulatedOpen   = errors.New("simulated open failure")
+	errSimulatedStat   = errors.New("simulated stat failure")
 )
 
 type openFileCall struct {
@@ -32,6 +33,24 @@ type openFileStub struct {
 func (s *openFileStub) open(_ *os.Root, name string, flags int, mode fs.FileMode) (*os.File, error) {
 	s.calls = append(s.calls, openFileCall{name: name, flags: flags, mode: mode})
 	return nil, s.err
+}
+
+type recordingOpen struct {
+	calls []openFileCall
+}
+
+func (r *recordingOpen) open(root *os.Root, name string, flags int, mode fs.FileMode) (*os.File, error) {
+	r.calls = append(r.calls, openFileCall{name: name, flags: flags, mode: mode})
+	return root.OpenFile(name, flags, mode)
+}
+
+type recordingChmod struct {
+	modes []fs.FileMode
+}
+
+func (r *recordingChmod) chmod(file *os.File, mode fs.FileMode) error {
+	r.modes = append(r.modes, mode)
+	return file.Chmod(mode)
 }
 
 type syncStub struct {
@@ -61,6 +80,17 @@ func (s *closeStub) close(file *os.File) error {
 	return file.Close()
 }
 
+type otherRootOpener struct {
+	opened *os.Root
+	other  string
+}
+
+func (o *otherRootOpener) open(string) (*os.Root, error) {
+	root, err := os.OpenRoot(o.other)
+	o.opened = root
+	return root, err
+}
+
 func failChmod(*os.File, fs.FileMode) error {
 	return errSimulatedChmod
 }
@@ -69,8 +99,26 @@ func failDirOpen(*os.Root, string) (*os.File, error) {
 	return nil, errSimulatedOpen
 }
 
+func failDirStat(*os.File) (fs.FileInfo, error) {
+	return nil, errSimulatedStat
+}
+
+func failRootOpen(string) (*os.Root, error) {
+	return nil, errSimulatedOpen
+}
+
+func failRootStat(*os.Root, string) (fs.FileInfo, error) {
+	return nil, errSimulatedStat
+}
+
 func closeRootWithFailure(root *os.Root) error {
 	return errors.Join(root.Close(), errSimulatedClose)
+}
+
+func openFileWithFailure(err error) func(string, int, fs.FileMode) (*os.File, error) {
+	return func(string, int, fs.FileMode) (*os.File, error) {
+		return nil, err
+	}
 }
 
 func removeWithFailure(err error) func(*os.Root, string) error {
@@ -85,6 +133,31 @@ func swapSeam[T any](t *testing.T, seam *T, replacement T) {
 	original := *seam
 	*seam = replacement
 	t.Cleanup(func() { *seam = original })
+}
+
+func symlinkedDirectory(t *testing.T) (link, target string) {
+	t.Helper()
+
+	base := t.TempDir()
+	target = filepath.Join(base, "target")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatalf("create directory behind the symlink: %v", err)
+	}
+	link = filepath.Join(base, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("create directory symlink: %v", err)
+	}
+	return link, target
+}
+
+func openDescriptorCount(t *testing.T) int {
+	t.Helper()
+
+	entries, err := os.ReadDir("/dev/fd")
+	if err != nil {
+		t.Fatalf("list open descriptors: %v", err)
+	}
+	return len(entries)
 }
 
 func assertFileContent(t *testing.T, dir, name, want string, mode fs.FileMode) {

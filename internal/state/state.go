@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/webstudiobond/sys-monitor/internal/atomicfile"
@@ -24,8 +26,16 @@ const (
 const DefaultPath = "/var/lib/sys-monitor/state.json"
 
 var (
-	stateMu         sync.Mutex
 	errCorruptState = errors.New("state file is corrupt")
+	stateMu         sync.Mutex
+)
+
+var (
+	fileClose    = (*os.File).Close
+	fileStat     = (*os.File).Stat
+	rootClose    = (*os.Root).Close
+	rootLstat    = (*os.Root).Lstat
+	rootOpenFile = (*os.Root).OpenFile
 )
 
 // PendingRebootState records the last pending reboot alert so daemon restarts do not repeat it
@@ -56,7 +66,8 @@ type State struct {
 }
 
 // Load reads the state stored at path; a missing directory or file yields a fresh state because a
-// first run has no saved position yet.
+// first run has no saved position yet. A state file that is a symlink or another special file is an
+// error rather than a fresh state, so that a replaced file never passes unnoticed.
 func Load(path string) (State, error) {
 	stateMu.Lock()
 	defer stateMu.Unlock()
@@ -66,7 +77,7 @@ func Load(path string) (State, error) {
 
 func loadState(path string) (State, error) {
 	dir, name := split(path)
-	root, err := os.OpenRoot(dir)
+	root, err := atomicfile.OpenRoot(dir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return State{}, nil
@@ -74,30 +85,75 @@ func loadState(path string) (State, error) {
 		return State{}, fmt.Errorf("open state directory %q: %w", dir, err)
 	}
 
-	data, err := readLimitedFile(root, name, maxStateSize)
-	if closeErr := root.Close(); err == nil {
+	data, exists, err := readState(root, name)
+	if closeErr := rootClose(root); err == nil {
 		err = closeErr
 	}
-	if errors.Is(err, fs.ErrNotExist) {
-		return State{}, nil
-	}
 	if err != nil {
+		if errors.Is(err, errCorruptState) {
+			return State{}, err
+		}
 		return State{}, fmt.Errorf("read state %q: %w", path, err)
 	}
-
-	var current State
-	if err := json.Unmarshal(data, &current); err != nil {
-		return State{}, fmt.Errorf("%w: decode state %q: %w", errCorruptState, path, err)
+	if !exists {
+		return State{}, nil
 	}
-	return current, nil
+	return decodeState(path, data)
 }
 
-func readLimitedFile(root *os.Root, name string, limit int64) ([]byte, error) {
-	file, err := root.Open(name)
-	if err != nil {
-		return nil, fmt.Errorf("open state file: %w", err)
+func readState(root *os.Root, name string) (data []byte, exists bool, err error) {
+	info, err := rootLstat(root, name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, false, nil
 	}
-	return readBounded(file, limit)
+	if err != nil {
+		return nil, false, fmt.Errorf("stat state file: %w", err)
+	}
+	if info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("state file must be a regular file and not a symlink, found %s", describeFileType(info.Mode()))
+	}
+
+	file, err := rootOpenFile(root, name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, false, fmt.Errorf("open state file: %w", err)
+	}
+	if verifyErr := verifyStateFile(file, info); verifyErr != nil {
+		return nil, false, closeStateFile(file, verifyErr)
+	}
+
+	data, err = readBounded(file, maxStateSize)
+	return data, true, err
+}
+
+func describeFileType(mode fs.FileMode) string {
+	switch {
+	case mode&fs.ModeSymlink != 0:
+		return "a symlink"
+	case mode.IsDir():
+		return "a directory"
+	case mode&fs.ModeNamedPipe != 0:
+		return "a named pipe"
+	default:
+		return "a special file"
+	}
+}
+
+func verifyStateFile(file *os.File, expected fs.FileInfo) error {
+	opened, err := fileStat(file)
+	if err != nil {
+		return fmt.Errorf("stat state file: %w", err)
+	}
+	if !opened.Mode().IsRegular() || !os.SameFile(expected, opened) {
+		return errors.New("state file changed during load")
+	}
+	return nil
+}
+
+func closeStateFile(file *os.File, err error) error {
+	if closeErr := fileClose(file); closeErr != nil {
+		return errors.Join(err, fmt.Errorf("close state file: %w", closeErr))
+	}
+	return err
 }
 
 func readBounded(file io.ReadCloser, limit int64) ([]byte, error) {
@@ -115,6 +171,17 @@ func readBounded(file io.ReadCloser, limit int64) ([]byte, error) {
 	return data, nil
 }
 
+func decodeState(path string, data []byte) (State, error) {
+	var current *State
+	if err := json.Unmarshal(data, &current); err != nil {
+		return State{}, fmt.Errorf("%w: decode state %q: %w", errCorruptState, path, err)
+	}
+	if current == nil {
+		return State{}, fmt.Errorf("%w: decode state %q: null is not a state", errCorruptState, path)
+	}
+	return *current, nil
+}
+
 // Save atomically replaces the state stored at path with current.
 func Save(path string, current *State) error {
 	stateMu.Lock()
@@ -124,7 +191,8 @@ func Save(path string, current *State) error {
 }
 
 // Update serializes a read-modify-write update of the state stored at path, preserving fields not
-// changed by mutate and resetting corrupt state files instead of failing permanently.
+// changed by mutate. A corrupt state file is reset with a warning instead of failing permanently,
+// while a state file that is a symlink or another special file is never replaced.
 func Update(path string, mutate func(*State)) error {
 	stateMu.Lock()
 	defer stateMu.Unlock()
@@ -134,6 +202,7 @@ func Update(path string, mutate func(*State)) error {
 		if !errors.Is(err, errCorruptState) {
 			return err
 		}
+		slog.Warn("state file is corrupt, resetting it", "path", path, "error", err)
 		current = State{}
 	}
 	if mutate != nil {
@@ -146,6 +215,9 @@ func saveState(path string, current *State) error {
 	data, err := json.Marshal(current)
 	if err != nil {
 		return fmt.Errorf("encode state: %w", err)
+	}
+	if len(data) > maxStateSize {
+		return fmt.Errorf("encode state: %d bytes exceed the maximum size of %d bytes", len(data), maxStateSize)
 	}
 	dir, name := split(path)
 	if err := atomicfile.Write(dir, name, data, fileMode); err != nil {

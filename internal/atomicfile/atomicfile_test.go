@@ -1,10 +1,12 @@
 package atomicfile
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -38,6 +40,25 @@ func TestWriteAppliesRequestedPermissions(t *testing.T) {
 	assertFileContent(t, dir, "report.txt", "body", 0o400)
 }
 
+func TestWriteCreatesPartOwnerOnly(t *testing.T) {
+	dir := t.TempDir()
+	open := &recordingOpen{}
+	chmod := &recordingChmod{}
+	swapSeam(t, &rootOpenFile, open.open)
+	swapSeam(t, &fileChmod, chmod.chmod)
+
+	if err := Write(dir, "state.json", []byte("body"), 0o666); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if len(open.calls) != 1 || open.calls[0].mode != partMode {
+		t.Fatalf("expected the part file to be created with mode %04o, got %+v", partMode, open.calls)
+	}
+	if !slices.Equal(chmod.modes, []fs.FileMode{0o666}) {
+		t.Fatalf("expected the broader mode to be applied only after the write, got %v", chmod.modes)
+	}
+	assertFileContent(t, dir, "state.json", "body", 0o666)
+}
+
 func TestWriteRejectsInvalidNames(t *testing.T) {
 	t.Parallel()
 
@@ -68,6 +89,48 @@ func TestWriteRejectsInvalidNames(t *testing.T) {
 	}
 }
 
+func TestWriteRejectsSpecialPermissionBits(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		perm fs.FileMode
+	}{
+		{name: "setuid", perm: 0o600 | fs.ModeSetuid},
+		{name: "setgid", perm: 0o600 | fs.ModeSetgid},
+		{name: "sticky", perm: 0o600 | fs.ModeSticky},
+		{name: "type bit", perm: 0o600 | fs.ModeDir},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+
+			err := Write(dir, "state.json", []byte("body"), tc.perm)
+			if err == nil || !strings.Contains(err.Error(), "invalid file mode") {
+				t.Fatalf("expected the mode %v to be rejected, got %v", tc.perm, err)
+			}
+			assertMissing(t, filepath.Join(dir, "state.json"))
+			assertNoPartFiles(t, dir)
+		})
+	}
+}
+
+func TestWriteRejectsEmptyDirectory(t *testing.T) {
+	work := t.TempDir()
+	t.Chdir(work)
+
+	if err := Write("", "state.json", []byte("body"), 0o600); err == nil || !strings.Contains(err.Error(), "must not be empty") {
+		t.Fatalf("expected the empty directory to be rejected, got %v", err)
+	}
+	if _, err := OpenRoot(""); err == nil || !strings.Contains(err.Error(), "must not be empty") {
+		t.Fatalf("expected OpenRoot to reject the empty directory, got %v", err)
+	}
+	assertMissing(t, filepath.Join(work, "state.json"))
+}
+
 func TestWriteFailsWhenDirectoryMissing(t *testing.T) {
 	t.Parallel()
 
@@ -76,6 +139,19 @@ func TestWriteFailsWhenDirectoryMissing(t *testing.T) {
 	err := Write(missing, "state.json", []byte("body"), 0o600)
 	if err == nil || !containsAll(err.Error(), "open directory", missing) {
 		t.Fatalf("expected open directory error naming %q, got %v", missing, err)
+	}
+}
+
+func TestOpenRootKeepsMissingDirectoryError(t *testing.T) {
+	t.Parallel()
+
+	missing := filepath.Join(t.TempDir(), "missing")
+
+	for _, dir := range []string{missing, missing + "/"} {
+		_, err := OpenRoot(dir)
+		if err == nil || !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("expected the missing directory %q to surface as absent, got %v", dir, err)
+		}
 	}
 }
 
@@ -88,8 +164,176 @@ func TestWriteFailsWhenDirectoryIsRegularFile(t *testing.T) {
 	}
 
 	err := Write(file, "state.json", []byte("body"), 0o600)
-	if err == nil || !containsAll(err.Error(), "open directory", file) {
-		t.Fatalf("expected open directory error naming %q, got %v", file, err)
+	if err == nil || !containsAll(err.Error(), "must be a real directory and not a symlink", file) {
+		t.Fatalf("expected the regular file %q to be refused as a directory, got %v", file, err)
+	}
+}
+
+func TestWriteRefusesSymlinkedDirectoryWithTrailingSlash(t *testing.T) {
+	t.Parallel()
+
+	link, target := symlinkedDirectory(t)
+
+	_, err := OpenRoot(link + "/")
+	assertRefusedSymlink(t, err)
+	err = Write(link+"/", "state.json", []byte("body"), 0o600)
+	assertRefusedSymlink(t, err)
+	assertMissing(t, filepath.Join(target, "state.json"))
+}
+
+func TestOpenRootRefusesSymlinkedDirectory(t *testing.T) {
+	t.Parallel()
+
+	link, target := symlinkedDirectory(t)
+
+	tests := []struct {
+		name string
+		dir  string
+	}{
+		{name: "plain", dir: link},
+		{name: "dot component", dir: link + "/."},
+		{name: "double slash", dir: link + "//"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := OpenRoot(tc.dir)
+			assertRefusedSymlink(t, err)
+			err = Write(tc.dir, "state.json", []byte("body"), 0o600)
+			assertRefusedSymlink(t, err)
+			assertMissing(t, filepath.Join(target, "state.json"))
+		})
+	}
+}
+
+func TestOpenRootAllowsSymlinkedAncestor(t *testing.T) {
+	t.Parallel()
+
+	link, target := symlinkedDirectory(t)
+	nested := filepath.Join(target, "nested")
+	if err := os.Mkdir(nested, 0o700); err != nil {
+		t.Fatalf("create nested directory: %v", err)
+	}
+
+	for _, dir := range []string{filepath.Join(link, "nested"), filepath.Join(link, "nested") + "/"} {
+		if err := Write(dir, "state.json", []byte("body"), 0o600); err != nil {
+			t.Fatalf("expected the directory below a symlinked ancestor %q to be accepted, got %v", dir, err)
+		}
+		assertFileContent(t, nested, "state.json", "body", 0o600)
+	}
+}
+
+func TestOpenRootDetectsDirectorySwap(t *testing.T) {
+	opener := &otherRootOpener{other: t.TempDir()}
+	swapSeam(t, &openRoot, opener.open)
+
+	_, err := OpenRoot(t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "changed during open") {
+		t.Fatalf("expected the directory swap between the two opens to surface, got %v", err)
+	}
+	if _, statErr := opener.opened.Stat("."); statErr == nil {
+		t.Fatal("expected the root of the other directory to be closed")
+	}
+}
+
+func TestOpenRootSurfacesFailures(t *testing.T) {
+	tests := []struct {
+		stub    func(t *testing.T)
+		wantErr error
+		name    string
+		want    []string
+	}{
+		{
+			name:    "verification open refuses a symlink",
+			stub:    func(t *testing.T) { swapSeam(t, &osOpenFile, openFileWithFailure(syscall.ELOOP)) },
+			wantErr: syscall.ELOOP,
+			want:    []string{"must be a real directory and not a symlink"},
+		},
+		{
+			name:    "verification open fails",
+			stub:    func(t *testing.T) { swapSeam(t, &osOpenFile, openFileWithFailure(errSimulatedOpen)) },
+			wantErr: errSimulatedOpen,
+			want:    []string{"open directory"},
+		},
+		{
+			name:    "verification stat fails",
+			stub:    func(t *testing.T) { swapSeam(t, &fileStat, failDirStat) },
+			wantErr: errSimulatedStat,
+			want:    []string{"stat directory"},
+		},
+		{
+			name:    "verification close fails",
+			stub:    func(t *testing.T) { swapSeam(t, &fileClose, (&closeStub{failsOn: 1}).close) },
+			wantErr: errSimulatedClose,
+			want:    []string{"close directory"},
+		},
+		{
+			name: "verification stat and close fail",
+			stub: func(t *testing.T) {
+				swapSeam(t, &fileStat, failDirStat)
+				swapSeam(t, &fileClose, (&closeStub{failsOn: 1}).close)
+			},
+			wantErr: errSimulatedStat,
+			want:    []string{errSimulatedStat.Error(), errSimulatedClose.Error()},
+		},
+		{
+			name:    "root open fails",
+			stub:    func(t *testing.T) { swapSeam(t, &openRoot, failRootOpen) },
+			wantErr: errSimulatedOpen,
+			want:    []string{"open directory"},
+		},
+		{
+			name:    "root stat fails",
+			stub:    func(t *testing.T) { swapSeam(t, &rootStat, failRootStat) },
+			wantErr: errSimulatedStat,
+			want:    []string{"stat directory"},
+		},
+		{
+			name: "root stat and close fail",
+			stub: func(t *testing.T) {
+				swapSeam(t, &rootStat, failRootStat)
+				swapSeam(t, &rootClose, closeRootWithFailure)
+			},
+			wantErr: errSimulatedClose,
+			want:    []string{errSimulatedStat.Error(), "close directory"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.stub(t)
+
+			_, err := OpenRoot(t.TempDir())
+			if err == nil || !containsAll(err.Error(), tc.want...) || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("expected %v carrying %v, got %v", tc.wantErr, tc.want, err)
+			}
+		})
+	}
+}
+
+func TestOpenRootLeavesNoDescriptors(t *testing.T) {
+	link, _ := symlinkedDirectory(t)
+	dir := t.TempDir()
+	missing := filepath.Join(t.TempDir(), "missing")
+
+	before := openDescriptorCount(t)
+	for range 20 {
+		for _, path := range []string{dir, link, missing} {
+			root, err := OpenRoot(path)
+			if err == nil {
+				if closeErr := root.Close(); closeErr != nil {
+					t.Fatalf("close root %q: %v", path, closeErr)
+				}
+			}
+		}
+		if err := Write(dir, "state.json", []byte("body"), 0o600); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+	if after := openDescriptorCount(t); after != before {
+		t.Fatalf("expected no descriptor leak, had %d open descriptors before and %d after", before, after)
 	}
 }
 
@@ -139,7 +383,7 @@ func TestWriteFailsWhenPartCannotBeCreated(t *testing.T) {
 
 func TestWriteCleansUpPartWhenCloseFails(t *testing.T) {
 	dir := t.TempDir()
-	stub := &closeStub{failsOn: 1}
+	stub := &closeStub{failsOn: 2}
 	swapSeam(t, &fileClose, stub.close)
 
 	err := Write(dir, "state.json", []byte("body"), 0o600)
@@ -250,15 +494,15 @@ func TestWriteToleratesUnsupportedDirectorySync(t *testing.T) {
 
 func TestWriteReportsDirectoryCloseFailure(t *testing.T) {
 	dir := t.TempDir()
-	stub := &closeStub{failsOn: 2}
+	stub := &closeStub{failsOn: 3}
 	swapSeam(t, &fileClose, stub.close)
 
 	err := Write(dir, "state.json", []byte("body"), 0o600)
 	if err == nil || !containsAll(err.Error(), "sync directory:", errSimulatedClose.Error()) {
 		t.Fatalf("expected the directory close failure to surface, got %v", err)
 	}
-	if stub.calls != 2 {
-		t.Fatalf("expected the part file and the directory to be closed, got %d closes", stub.calls)
+	if stub.calls != 3 {
+		t.Fatalf("expected the verified directory, the part file, and the synced directory to be closed, got %d closes", stub.calls)
 	}
 	assertFileContent(t, dir, "state.json", "body", 0o600)
 	assertNoPartFiles(t, dir)
@@ -274,4 +518,12 @@ func TestWriteReportsRootCloseFailure(t *testing.T) {
 	}
 	assertFileContent(t, dir, "state.json", "body", 0o600)
 	assertNoPartFiles(t, dir)
+}
+
+func assertRefusedSymlink(t *testing.T, err error) {
+	t.Helper()
+
+	if err == nil || !strings.Contains(err.Error(), "must be a real directory and not a symlink") {
+		t.Fatalf("expected the symlinked directory to be refused, got %v", err)
+	}
 }

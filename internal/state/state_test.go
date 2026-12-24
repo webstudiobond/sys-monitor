@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -167,6 +168,32 @@ func TestSaveRejectsUnrepresentableTime(t *testing.T) {
 	}
 }
 
+func TestSaveRejectsOversizedState(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(path, []byte(`{"cursor":"kept"}`), fileMode); err != nil {
+		t.Fatalf("write state: %v", err)
+	}
+
+	mounts := make([]string, 3000)
+	for i := range mounts {
+		mounts[i] = "/srv/example/mount-" + strconv.Itoa(i)
+	}
+	if err := Save(path, &State{ReadOnlyMounts: mounts}); err == nil || !strings.Contains(err.Error(), "exceed the maximum size") {
+		t.Fatalf("expected Save to reject the oversized state, got %v", err)
+	}
+	if err := Update(path, func(current *State) { current.ReadOnlyMounts = mounts }); err == nil ||
+		!strings.Contains(err.Error(), "exceed the maximum size") {
+		t.Fatalf("expected Update to reject the oversized state, got %v", err)
+	}
+
+	current, err := Load(path)
+	if err != nil || current.Cursor != "kept" {
+		t.Fatalf("expected the previous state to stay intact, got %+v, %v", current, err)
+	}
+}
+
 func TestLoadRejectsBrokenState(t *testing.T) {
 	t.Parallel()
 
@@ -177,6 +204,13 @@ func TestLoadRejectsBrokenState(t *testing.T) {
 		{name: "truncated json", raw: `{"cursor":"`},
 		{name: "wrong field type", raw: `{"cursor":17}`},
 		{name: "empty file", raw: ""},
+		{name: "null document", raw: "null"},
+		{name: "padded null document", raw: " null\n"},
+		{name: "array", raw: `[]`},
+		{name: "string", raw: `"text"`},
+		{name: "number", raw: "17"},
+		{name: "boolean", raw: "true"},
+		{name: "trailing data", raw: `{"cursor":"x"} trailing`},
 	}
 
 	for _, tc := range tests {
@@ -187,10 +221,258 @@ func TestLoadRejectsBrokenState(t *testing.T) {
 			if err := os.WriteFile(path, []byte(tc.raw), fileMode); err != nil {
 				t.Fatalf("write state: %v", err)
 			}
-			if _, err := Load(path); err == nil || errors.Is(err, fs.ErrNotExist) {
-				t.Fatalf("expected the broken state to surface, got %v", err)
+			if _, err := Load(path); err == nil || !errors.Is(err, errCorruptState) {
+				t.Fatalf("expected the broken state to surface as corrupt, got %v", err)
 			}
 		})
+	}
+}
+
+func TestLoadRejectsSpecialStateFiles(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range specialStateFiles() {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			path := filepath.Join(t.TempDir(), "state.json")
+			if err := tc.plant(t, path); err != nil {
+				t.Fatalf("plant the state file: %v", err)
+			}
+			_, err := Load(path)
+			assertRefusedStateFile(t, err)
+		})
+	}
+}
+
+func TestLoadRefusesSocket(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(shortStateDirectory(t), "state.json")
+	listenOnStateSocket(t, path)
+
+	_, err := Load(path)
+	assertRefusedStateFile(t, err)
+	if !strings.Contains(err.Error(), "found a special file") {
+		t.Fatalf("expected the socket to be named in the error, got %v", err)
+	}
+	err = Update(path, func(current *State) { current.Cursor = "ignored" })
+	assertRefusedStateFile(t, err)
+}
+
+func TestLoadReturnsAtOnceOnFifo(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := createFifo(t, path); err != nil {
+		t.Fatalf("plant the fifo: %v", err)
+	}
+
+	refused := make(chan error, 1)
+	go func() {
+		_, err := Load(path)
+		refused <- err
+	}()
+	select {
+	case err := <-refused:
+		assertRefusedStateFile(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Load is still blocked on the fifo after five seconds")
+	}
+
+	unrelated := make(chan error, 1)
+	go func() {
+		_, err := Load(filepath.Join(t.TempDir(), "state.json"))
+		unrelated <- err
+	}()
+	select {
+	case err := <-unrelated:
+		if err != nil {
+			t.Fatalf("expected an unrelated load to succeed, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the state mutex is still held after the refused load")
+	}
+}
+
+func TestLoadRefusesSymlinkedStateDirectory(t *testing.T) {
+	t.Parallel()
+
+	link, target := symlinkedStateDirectory(t)
+	path := filepath.Join(link, "state.json")
+
+	_, err := Load(path)
+	assertRefusedSymlinkedDirectory(t, err)
+	err = Update(path, func(current *State) { current.Cursor = "written" })
+	assertRefusedSymlinkedDirectory(t, err)
+	assertNoEntries(t, target)
+}
+
+func TestUpdateLeavesSpecialStateFileAlone(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range specialStateFiles() {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			path := filepath.Join(dir, "state.json")
+			if err := tc.plant(t, path); err != nil {
+				t.Fatalf("plant the state file: %v", err)
+			}
+			before, err := os.Lstat(path)
+			if err != nil {
+				t.Fatalf("stat the planted state file: %v", err)
+			}
+
+			err = Update(path, func(current *State) { current.Cursor = "written" })
+			assertRefusedStateFile(t, err)
+
+			after, err := os.Lstat(path)
+			if err != nil || after.Mode()&fs.ModeType != before.Mode()&fs.ModeType {
+				t.Fatalf("expected the state file to keep its type, got %v (%v)", after, err)
+			}
+			if data, err := os.ReadFile(filepath.Clean(filepath.Join(dir, "other.json"))); err == nil && string(data) != `{"cursor":"other"}` {
+				t.Fatalf("expected the symlink target to stay untouched, got %q", data)
+			}
+			for _, entry := range leftoverPartFiles(t, dir) {
+				t.Errorf("unexpected leftover temporary file %q", entry)
+			}
+		})
+	}
+}
+
+func TestLoadDetectsStateFileSwap(t *testing.T) {
+	tests := []struct {
+		opened func(t *testing.T) *os.File
+		name   string
+	}{
+		{name: "another regular file", opened: openOtherStateFile},
+		{name: "named pipe", opened: openOtherFifo},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "state.json")
+			if err := os.WriteFile(path, []byte(`{"cursor":"seen"}`), fileMode); err != nil {
+				t.Fatalf("write state: %v", err)
+			}
+			seen, err := os.Stat(path)
+			if err != nil {
+				t.Fatalf("stat state: %v", err)
+			}
+			opened := tc.opened(t)
+			swapSeam(t, &rootLstat, stateFileStub{info: seen}.lstat)
+			swapSeam(t, &rootOpenFile, stateFileStub{opened: opened}.open)
+
+			_, err = Load(path)
+			if err == nil || !strings.Contains(err.Error(), "state file changed during load") {
+				t.Fatalf("expected the swapped state file to be refused, got %v", err)
+			}
+			if err := opened.Close(); !errors.Is(err, fs.ErrClosed) {
+				t.Fatalf("expected the opened file to be closed, got %v", err)
+			}
+		})
+	}
+}
+
+func TestLoadSurfacesFileFailures(t *testing.T) {
+	tests := []struct {
+		stub    func(t *testing.T)
+		wantErr error
+		name    string
+		want    []string
+	}{
+		{
+			name:    "stat fails",
+			stub:    func(t *testing.T) { swapSeam(t, &rootLstat, failLstat) },
+			wantErr: errSimulatedStat,
+			want:    []string{"stat state file"},
+		},
+		{
+			name:    "open fails",
+			stub:    func(t *testing.T) { swapSeam(t, &rootOpenFile, openStateFailure(errSimulatedOpen)) },
+			wantErr: errSimulatedOpen,
+			want:    []string{"open state file"},
+		},
+		{
+			name:    "file vanishes before the open",
+			stub:    func(t *testing.T) { swapSeam(t, &rootOpenFile, openStateFailure(fs.ErrNotExist)) },
+			wantErr: fs.ErrNotExist,
+			want:    []string{"open state file"},
+		},
+		{
+			name:    "stat of the opened file fails",
+			stub:    func(t *testing.T) { swapSeam(t, &fileStat, failFileStat) },
+			wantErr: errSimulatedStat,
+			want:    []string{"stat state file"},
+		},
+		{
+			name: "stat and close of the opened file fail",
+			stub: func(t *testing.T) {
+				swapSeam(t, &fileStat, failFileStat)
+				swapSeam(t, &fileClose, (&closeStub{failsOn: 1}).close)
+			},
+			wantErr: errSimulatedStat,
+			want:    []string{errSimulatedStat.Error(), errSimulatedClose.Error()},
+		},
+		{
+			name:    "close of the state directory fails",
+			stub:    func(t *testing.T) { swapSeam(t, &rootClose, failRootClose) },
+			wantErr: errSimulatedClose,
+			want:    []string{"read state"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.stub(t)
+
+			path := filepath.Join(t.TempDir(), "state.json")
+			if err := os.WriteFile(path, []byte(`{"cursor":"kept"}`), fileMode); err != nil {
+				t.Fatalf("write state: %v", err)
+			}
+			_, err := Load(path)
+			if err == nil || !containsAll(err.Error(), tc.want...) || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("expected %v carrying %v, got %v", tc.wantErr, tc.want, err)
+			}
+		})
+	}
+}
+
+func TestLoadLeavesNoDescriptors(t *testing.T) {
+	valid := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(valid, []byte(`{"cursor":"kept"}`), fileMode); err != nil {
+		t.Fatalf("write state: %v", err)
+	}
+	fifo := filepath.Join(t.TempDir(), "state.json")
+	if err := createFifo(t, fifo); err != nil {
+		t.Fatalf("plant the fifo: %v", err)
+	}
+	directory := filepath.Join(t.TempDir(), "state.json")
+	if err := os.Mkdir(directory, 0o700); err != nil {
+		t.Fatalf("plant the directory: %v", err)
+	}
+	link := filepath.Join(t.TempDir(), "state.json")
+	if err := plantDanglingSymlink(t, link); err != nil {
+		t.Fatalf("plant the symlink: %v", err)
+	}
+	missing := filepath.Join(t.TempDir(), "state.json")
+
+	before := openStateDescriptors(t)
+	for range 20 {
+		refused := 0
+		for _, path := range []string{valid, fifo, directory, link, missing} {
+			if _, err := Load(path); err != nil {
+				refused++
+			}
+		}
+		if refused != 3 {
+			t.Fatalf("expected the fifo, the directory, and the symlink to be refused, got %d refusals", refused)
+		}
+	}
+	if after := openStateDescriptors(t); after != before {
+		t.Fatalf("expected no descriptor leak, had %d open descriptors before and %d after", before, after)
 	}
 }
 
@@ -229,20 +511,6 @@ func TestLoadRejectsOversizedState(t *testing.T) {
 	}()
 	if err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
 		t.Fatalf("expected oversized state error, got %v", err)
-	}
-}
-
-func TestLoadSurfacesStateReadFailure(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	if err := os.Mkdir(filepath.Join(dir, "state.json"), fileMode); err != nil {
-		t.Fatalf("create state directory: %v", err)
-	}
-
-	_, err := Load(filepath.Join(dir, "state.json"))
-	if err == nil || errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), "read state file") {
-		t.Fatalf("expected the unreadable state to surface, got %v", err)
 	}
 }
 
@@ -409,6 +677,26 @@ func TestUpdateSelfHealsCorruptStateAndFailsOnInvalidParent(t *testing.T) {
 	}
 	if err := Update(filepath.Join(notDir, "state.json"), nil); err == nil {
 		t.Fatal("expected invalid parent error from Update")
+	}
+}
+
+func TestUpdateWarnsWhenResettingCorruptState(t *testing.T) {
+	logs := useRecordedLog(t)
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(path, []byte("{corrupt"), fileMode); err != nil {
+		t.Fatalf("write corrupt state: %v", err)
+	}
+
+	if err := Update(path, func(current *State) { current.Cursor = "reset" }); err != nil {
+		t.Fatalf("expected Update to heal the corrupt state, got %v", err)
+	}
+	if !containsAll(logs.String(), "state file is corrupt, resetting it", "path="+path) {
+		t.Fatalf("expected the reset to be logged, got %q", logs.String())
+	}
+
+	healed, err := Load(path)
+	if err != nil || healed.Cursor != "reset" {
+		t.Fatalf("expected the healed state, got %+v, %v", healed, err)
 	}
 }
 
