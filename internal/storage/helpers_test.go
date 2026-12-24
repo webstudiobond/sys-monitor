@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -136,7 +137,7 @@ func newRig(t *testing.T) *rig {
 	current.ticks.Store(startedAt.UnixNano())
 	current.sink = NewSink(current.sender, Settings{ServerName: serverName, Burst: testBurst, Cooldown: testCooldown})
 	current.sink.clock = current.now
-	current.sink.namesDir = filepath.Join(t.TempDir(), "block")
+	current.sink.namesDir = filepath.Join(t.TempDir(), "sys")
 	current.sink.retryBase = time.Second
 	return current
 }
@@ -214,7 +215,27 @@ func mapperDeviceAt(index int) string {
 }
 
 func mapperNamePath(dir, device string) string {
-	return filepath.Join(dir, device, "dm", "name")
+	return filepath.Join(dir, "devices", "virtual", sysBlockDir, device, mapperNameFile)
+}
+
+func linkMapperDeviceTo(dir, device, target string) error {
+	block := filepath.Join(dir, sysBlockDir)
+	if err := os.MkdirAll(block, 0o700); err != nil {
+		return fmt.Errorf("create %q: %w", block, err)
+	}
+	if err := os.Symlink(target, filepath.Join(block, device)); err != nil {
+		return fmt.Errorf("link %q to %q: %w", device, target, err)
+	}
+	return nil
+}
+
+func linkMapperDevice(t *testing.T, dir, device string) {
+	t.Helper()
+
+	target := filepath.Join("..", "devices", "virtual", sysBlockDir, device)
+	if err := linkMapperDeviceTo(dir, device, target); err != nil && !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("link %q to %q: %v", device, target, err)
+	}
 }
 
 func fsErrorPrefix() string {
@@ -242,13 +263,51 @@ func assertMessage(t *testing.T, message notify.Message, title, want string) {
 func writeMapperName(t *testing.T, dir, device, name string) {
 	t.Helper()
 
+	writeMapperNameFile(t, dir, device, name+"\n")
+}
+
+func writeMapperNameFile(t *testing.T, dir, device, content string) {
+	t.Helper()
+
 	path := mapperNamePath(dir, device)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatalf("create %q: %v", filepath.Dir(path), err)
 	}
-	if err := os.WriteFile(path, []byte(name+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatalf("write %q: %v", path, err)
 	}
+	linkMapperDevice(t, dir, device)
+}
+
+var rootOpens atomic.Int64
+
+func countOpenRoot(name string) (*os.Root, error) {
+	rootOpens.Add(1)
+	return os.OpenRoot(name)
+}
+
+func countRootOpens(t *testing.T) {
+	t.Helper()
+
+	rootOpens.Store(0)
+	original := openRoot
+	openRoot = countOpenRoot
+	t.Cleanup(func() { openRoot = original })
+}
+
+func nameFailureLogs(logs *syncedBuffer) (warnings, debugs int) {
+	for line := range strings.Lines(logs.String()) {
+		if !strings.Contains(line, `msg="mapper name is unavailable"`) {
+			continue
+		}
+		switch {
+		case strings.Contains(line, "level=WARN"):
+			warnings++
+		case strings.Contains(line, "level=DEBUG"):
+			debugs++
+		}
+	}
+	return warnings, debugs
 }
 
 type syncedBuffer struct {
@@ -272,6 +331,10 @@ func (b *syncedBuffer) String() string {
 
 func capturingLogger(logs *syncedBuffer) *slog.Logger {
 	return slog.New(slog.NewTextHandler(logs, nil))
+}
+
+func debugLogger(logs *syncedBuffer) *slog.Logger {
+	return slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 }
 
 func assertLogged(t *testing.T, logs *syncedBuffer, want string) {

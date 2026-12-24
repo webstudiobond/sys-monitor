@@ -11,7 +11,8 @@ func TestNewSinkKeepsItsSettings(t *testing.T) {
 	t.Parallel()
 
 	sink := NewSink(nil, Settings{ServerName: serverName, Burst: testBurst, Cooldown: testCooldown})
-	if sink.notifier != nil || sink.logger == nil || sink.clock == nil || sink.server != serverName || sink.namesDir != sysBlockDir {
+	if sink.notifier != nil || sink.logger == nil || sink.clock == nil || sink.server != serverName || sink.namesDir != sysDir ||
+		sink.nameCache == nil {
 		t.Fatalf("unexpected sink wiring: %+v", sink)
 	}
 	if sink.wait != testBurst || sink.gap != testCooldown || sink.retryBase != sendRetryBase {
@@ -23,8 +24,8 @@ func TestNewSinkStartsIdle(t *testing.T) {
 	t.Parallel()
 
 	sink := NewSink(nil, Settings{})
-	if len(sink.faults) != 0 || sink.burst != nil || len(sink.queue) != 0 || !sink.retryAt.IsZero() ||
-		sink.attempts != 0 || sink.replaying || sink.Pending() {
+	if len(sink.faults) != 0 || len(sink.nameCache) != 0 || sink.burst != nil || len(sink.queue) != 0 || !sink.retryAt.IsZero() ||
+		sink.attempts != 0 || sink.replaying || sink.nameFailureReported || sink.Pending() {
 		t.Fatalf("expected a sink that starts idle: %+v", sink)
 	}
 }

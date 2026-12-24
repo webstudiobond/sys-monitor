@@ -1,33 +1,43 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/webstudiobond/sys-monitor/internal/printable"
 )
 
 const (
-	sysBlockDir     = "/sys/block"
-	mapperNameFile  = "dm/name"
-	mapperNameLimit = 64
+	sysDir             = "/sys"
+	sysBlockDir        = "block"
+	mapperNameFile     = "dm/name"
+	mapperNameLimit    = 127
+	maxMapperFileBytes = mapperNameLimit + 1
+	nameCacheTTL       = time.Second
+	maxNameCacheSize   = 64
 )
 
 var (
 	mapperDevice     = regexp.MustCompile(`^dm-\d+$`)
-	mapperNameFormat = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$`)
+	mapperNameFormat = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,126}$`)
 	closeRoot        = (*os.Root).Close
+	openRoot         = os.OpenRoot
 )
 
+type nameCacheEntry struct {
+	at   time.Time
+	name string
+}
+
 func mapperName(dir, device string) (string, error) {
-	if !mapperDevice.MatchString(device) {
-		return "", nil
-	}
-	root, err := os.OpenRoot(dir)
+	root, err := openRoot(dir)
 	if err != nil {
 		return "", fmt.Errorf("open %s: %w", dir, err)
 	}
@@ -42,7 +52,7 @@ func mapperName(dir, device string) (string, error) {
 }
 
 func readMapperName(root *os.Root, device string) (string, error) {
-	file, err := root.Open(path.Join(device, mapperNameFile))
+	file, err := root.Open(path.Join(sysBlockDir, device, mapperNameFile))
 	if err != nil {
 		return "", fmt.Errorf("open %s/%s: %w", device, mapperNameFile, err)
 	}
@@ -50,7 +60,7 @@ func readMapperName(root *os.Root, device string) (string, error) {
 }
 
 func readName(file io.ReadCloser, device string) (string, error) {
-	data, readErr := io.ReadAll(io.LimitReader(file, mapperNameLimit+1))
+	data, readErr := io.ReadAll(io.LimitReader(file, maxMapperFileBytes+1))
 	closeErr := file.Close()
 	if readErr != nil {
 		return "", fmt.Errorf("read %s/%s: %w", device, mapperNameFile, readErr)
@@ -58,20 +68,54 @@ func readName(file io.ReadCloser, device string) (string, error) {
 	if closeErr != nil {
 		return "", fmt.Errorf("close %s/%s: %w", device, mapperNameFile, closeErr)
 	}
-	text := strings.TrimSpace(string(data))
+	text := strings.TrimSuffix(string(data), "\n")
 	name := printable.Clip(text, mapperNameLimit)
-	if len(text) > mapperNameLimit || !mapperNameFormat.MatchString(name) {
+	if len(data) > maxMapperFileBytes || len(text) > mapperNameLimit || !mapperNameFormat.MatchString(name) {
 		return "", fmt.Errorf("%s/%s holds %q instead of a mapper name", device, mapperNameFile, name)
 	}
 	return name, nil
 }
 
-func (s *Sink) volumeName(device string) string {
+func (entry nameCacheEntry) fresh(now time.Time) bool {
+	delta := now.Sub(entry.at)
+	return delta >= 0 && delta < nameCacheTTL
+}
+
+func (s *Sink) volumeName(device string, now time.Time) string {
+	if !mapperDevice.MatchString(device) {
+		return ""
+	}
+	if entry, found := s.nameCache[device]; found && entry.fresh(now) {
+		return entry.name
+	}
 	name, err := mapperName(s.namesDir, device)
 	if err != nil {
-		s.logger.Debug("mapper name is unavailable", "device", device, "error", err)
+		s.reportNameFailure(device, err)
 	}
+	s.cacheName(device, name, now)
 	return name
+}
+
+func (s *Sink) cacheName(device, name string, now time.Time) {
+	if len(s.nameCache) >= maxNameCacheSize {
+		for key, entry := range s.nameCache {
+			if !entry.fresh(now) {
+				delete(s.nameCache, key)
+			}
+		}
+	}
+	if len(s.nameCache) < maxNameCacheSize {
+		s.nameCache[device] = nameCacheEntry{at: now, name: name}
+	}
+}
+
+func (s *Sink) reportNameFailure(device string, err error) {
+	report := s.logger.Debug
+	if !errors.Is(err, fs.ErrNotExist) && !s.nameFailureReported {
+		s.nameFailureReported = true
+		report = s.logger.Warn
+	}
+	report("mapper name is unavailable", "device", device, "error", err)
 }
 
 func location(current *fault) string {

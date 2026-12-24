@@ -32,20 +32,22 @@ type Settings struct {
 // waits for a cooldown that doubles after every summary up to a day. Once a device stays quiet
 // for a cooldown, its episode ends with a closing summary of what was not reported yet.
 type Sink struct {
-	notifier  notify.Notifier
-	logger    *slog.Logger
-	clock     func() time.Time
-	faults    map[faultKey]*fault
-	burst     *burstWindow
-	retryAt   time.Time
-	server    string
-	namesDir  string
-	queue     []notify.Message
-	wait      time.Duration
-	gap       time.Duration
-	retryBase time.Duration
-	attempts  int
-	replaying bool
+	notifier            notify.Notifier
+	logger              *slog.Logger
+	clock               func() time.Time
+	faults              map[faultKey]*fault
+	nameCache           map[string]nameCacheEntry
+	burst               *burstWindow
+	retryAt             time.Time
+	server              string
+	namesDir            string
+	queue               []notify.Message
+	wait                time.Duration
+	gap                 time.Duration
+	retryBase           time.Duration
+	attempts            int
+	replaying           bool
+	nameFailureReported bool
 }
 
 // NewSink creates a sink that reports storage errors to notifier.
@@ -55,8 +57,9 @@ func NewSink(notifier notify.Notifier, settings Settings) *Sink {
 		logger:    slog.Default(),
 		clock:     time.Now,
 		faults:    make(map[faultKey]*fault),
+		nameCache: make(map[string]nameCacheEntry),
 		server:    settings.ServerName,
-		namesDir:  sysBlockDir,
+		namesDir:  sysDir,
 		wait:      settings.Burst,
 		gap:       settings.Cooldown,
 		retryBase: sendRetryBase,
@@ -70,8 +73,8 @@ func (s *Sink) Observe(ctx context.Context, record kernel.Record) {
 	if !matched {
 		return
 	}
-	event.name = s.volumeName(event.device)
 	now := s.clock()
+	event.name = s.volumeName(event.device, now)
 	if record.Missed {
 		s.add(event, eventTime(record.At, now), true)
 		return
