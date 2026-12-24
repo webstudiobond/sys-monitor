@@ -7,17 +7,33 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
+	"slices"
 	"strings"
+	"time"
+
+	"github.com/webstudiobond/sys-monitor/internal/printable"
 )
 
 const (
-	maxOutputBytes = 1 << 20
-	maxStderrBytes = 64 * 1024
+	maxOutputBytes       = 1 << 20
+	maxStderrBytes       = 2048
+	maxCommandErrorBytes = 512
+	truncatedSuffix      = " ...(truncated)"
 )
 
-// Spec describes an external command invocation together with its optional streams, environment, and arguments.
+var (
+	baseEnvironment = []string{
+		"PATH=/usr/bin:/bin",
+		"LANG=C.UTF-8",
+		"SYSTEMD_COLORS=0",
+	}
+	waitDelay = 5 * time.Second
+)
+
+// Spec describes an external command invocation together with its optional streams, arguments, and the
+// environment entries layered over a fixed base environment, so that the calling process environment is
+// never inherited.
 type Spec struct {
 	Stdin  io.Reader
 	Stdout io.Writer
@@ -34,7 +50,9 @@ type Runner interface {
 	Output(ctx context.Context, spec *Spec) ([]byte, error)
 }
 
-// OSRunner executes allowlisted commands against the host operating system using os/exec.
+// OSRunner executes allowlisted commands against the host operating system. A command receives the fixed
+// base environment instead of the daemon's one, and when its context ends the whole process group of the
+// command is killed, so that no descendant outlives the call or keeps its pipes open.
 type OSRunner struct{}
 
 // Run executes the command described by spec and includes captured stderr when no custom Stderr writer is provided.
@@ -49,7 +67,7 @@ func (OSRunner) Output(ctx context.Context, spec *Spec) ([]byte, error) {
 		return nil, err
 	}
 	if stdout.truncated {
-		return nil, fmt.Errorf("command %s %s output exceeds %d bytes", spec.Name, strings.Join(spec.Args, " "), maxOutputBytes)
+		return nil, fmt.Errorf("command %s output exceeds %d bytes", commandText(spec), maxOutputBytes)
 	}
 	return stdout.buf.Bytes(), nil
 }
@@ -76,11 +94,7 @@ func execute(ctx context.Context, spec *Spec, overrideStdout io.Writer) error {
 	}
 
 	if runErr := cmd.Run(); runErr != nil {
-		detail := ""
-		if stderr != nil {
-			detail = stderr.text()
-		}
-		return commandError(spec, detail, runErr)
+		return commandError(ctx, spec, stderr, runErr)
 	}
 	return nil
 }
@@ -106,14 +120,19 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 }
 
 func (b *limitedBuffer) text() string {
-	trimmed := strings.TrimSpace(b.buf.String())
-	if !b.truncated {
-		return trimmed
+	return clippedText(strings.TrimSpace(b.buf.String()), b.truncated, b.limit)
+}
+
+func clippedText(text string, dropped bool, limit int) string {
+	escaped := printable.Text(text)
+	if dropped || len(escaped) > limit {
+		clipped := printable.Clip(escaped, limit)
+		if clipped == "" {
+			return strings.TrimSpace(truncatedSuffix)
+		}
+		return clipped + truncatedSuffix
 	}
-	if trimmed == "" {
-		return "...(truncated)"
-	}
-	return trimmed + " ...(truncated)"
+	return escaped
 }
 
 func validateSpec(ctx context.Context, spec *Spec) error {
@@ -137,16 +156,31 @@ func buildCommand(ctx context.Context, spec *Spec) (*exec.Cmd, error) {
 	cmd.Dir = spec.Dir
 	cmd.Stdin = spec.Stdin
 	cmd.Stdout = spec.Stdout
-	if len(spec.Env) > 0 {
-		cmd.Env = append(os.Environ(), spec.Env...)
-	}
+	cmd.Env = childEnvironment(spec.Env)
+	cmd.WaitDelay = waitDelay
+	isolateProcessGroup(cmd)
 	return cmd, nil
 }
 
-func commandError(spec *Spec, stderr string, runErr error) error {
-	message := strings.TrimSpace(stderr)
-	if message == "" {
-		return fmt.Errorf("command %s %s failed: %w", spec.Name, strings.Join(spec.Args, " "), runErr)
+func childEnvironment(extra []string) []string {
+	return slices.Concat(baseEnvironment, extra)
+}
+
+func commandText(spec *Spec) string {
+	return clippedText(strings.Join(slices.Concat([]string{spec.Name}, spec.Args), " "), false, maxCommandErrorBytes)
+}
+
+func commandError(ctx context.Context, spec *Spec, stderr *limitedBuffer, runErr error) error {
+	detail := ""
+	if stderr != nil {
+		detail = stderr.text()
 	}
-	return fmt.Errorf("command %s %s failed: %w: %s", spec.Name, strings.Join(spec.Args, " "), runErr, message)
+	if detail != "" {
+		detail = ": " + detail
+	}
+	err := fmt.Errorf("command %s failed: %w%s", commandText(spec), runErr, detail)
+	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+		err = fmt.Errorf("%w: %w", err, ctxErr)
+	}
+	return err
 }
