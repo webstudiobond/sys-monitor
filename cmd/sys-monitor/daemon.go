@@ -90,6 +90,7 @@ type environment struct {
 	newNTP           func(config.NTPConfig, string) periodicProbe
 	newPendingReboot func(config.RebootRequiredConfig, string, string) periodicProbe
 	notify           func(context.Context, string) error
+	watchdogInterval func() (time.Duration, error)
 	now              func() time.Time
 	queryClock       func(context.Context) (ntp.Status, error)
 	senders          func(*config.Config) []notify.Sender
@@ -119,6 +120,7 @@ func hostEnvironment(runner cmdexec.Runner) *environment {
 		newNTP:           defaultNTPMonitor,
 		newPendingReboot: defaultPendingRebootMonitor,
 		notify:           sdNotify,
+		watchdogInterval: watchdogInterval,
 		now:              time.Now,
 		queryClock:       ntp.QueryStatus,
 		senders:          buildSenders,
@@ -284,9 +286,9 @@ func runDaemon(ctx context.Context, env *environment) error {
 		})
 	}
 
-	ping, err := watchdogInterval()
+	ping, err := env.watchdogInterval()
 	if err != nil && !errors.Is(err, errNoWatchdog) {
-		slog.Warn("systemd watchdog timeout is unusable, watchdog pings are disabled", "error", err)
+		slog.Warn("systemd watchdog is unusable, watchdog pings are disabled", "error", err)
 	}
 	wg.Go(func() {
 		runWatchdog(ctx, env.notify, ping, &alive, env.staleAfter)
@@ -296,10 +298,9 @@ func runDaemon(ctx context.Context, env *environment) error {
 		slog.Warn("systemd could not be notified about readiness", "error", err)
 	}
 
+	<-ctx.Done()
+	notifyStopping(ctx, notifyTimeout, env.notify)
 	wg.Wait()
-	if err := env.notify(context.WithoutCancel(ctx), "STOPPING=1"); err != nil {
-		slog.Warn("systemd could not be notified about the shutdown", "error", err)
-	}
 	return nil
 }
 

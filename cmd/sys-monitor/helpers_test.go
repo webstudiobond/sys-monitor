@@ -250,6 +250,20 @@ func (a *fakeAuditRun) Run(ctx context.Context, progress func()) {
 	<-ctx.Done()
 }
 
+type heldAuditRun struct {
+	release chan struct{}
+}
+
+func (a *heldAuditRun) Run(ctx context.Context, progress func()) {
+	progress()
+	<-ctx.Done()
+	<-a.release
+}
+
+func auditFactory(run auditRun) func(cmdexec.Runner, notify.Notifier, audit.Settings) auditRun {
+	return func(cmdexec.Runner, notify.Notifier, audit.Settings) auditRun { return run }
+}
+
 type fakeKernelRun struct {
 	started   chan struct{}
 	notifier  notify.Notifier
@@ -287,6 +301,14 @@ func (r *fakeRebootRun) Observe() {
 func (r *fakeRebootRun) Run(ctx context.Context) {
 	close(r.started)
 	<-ctx.Done()
+}
+
+func noWatchdog() (time.Duration, error) {
+	return 0, errNoWatchdog
+}
+
+func fastWatchdog() (time.Duration, error) {
+	return 5 * time.Millisecond, nil
 }
 
 type streamRunner struct {
@@ -529,8 +551,9 @@ func newTestRig(t *testing.T, settings *config.Config) *testRig {
 			rig.pending.statePath = statePath
 			return rig.pending
 		},
-		notify: rig.notify.notify,
-		now:    time.Now,
+		notify:           rig.notify.notify,
+		watchdogInterval: noWatchdog,
+		now:              time.Now,
 		queryClock: func(context.Context) (ntp.Status, error) {
 			return ntp.Status{Synchronized: true}, nil
 		},
@@ -629,6 +652,21 @@ func assertSystemdHandshake(t *testing.T, rig *testRig, stop func(*testing.T)) {
 
 	stop(t)
 	if got, want := rig.notify.recorded(), []string{"READY=1", "STOPPING=1"}; !slices.Equal(got, want) {
+		t.Fatalf("expected %v, got %v", want, got)
+	}
+}
+
+func assertOutcome[T comparable](t *testing.T, got T, err error, want T, wantErr string) {
+	t.Helper()
+
+	switch {
+	case wantErr != "":
+		if err == nil || !strings.Contains(err.Error(), wantErr) {
+			t.Fatalf("expected %q, got %v", wantErr, err)
+		}
+	case err != nil:
+		t.Fatalf("unexpected error: %v", err)
+	case got != want:
 		t.Fatalf("expected %v, got %v", want, got)
 	}
 }

@@ -8,15 +8,19 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 const (
-	minimumPingInterval = time.Second
+	minimumWatchdogTime = 2 * time.Second
 	maximumWatchdogTime = 6 * time.Hour
+	maxNotifySocketPath = 107
+	notifyTimeout       = 5 * time.Second
 )
 
 var errNoWatchdog = errors.New("systemd announced no watchdog timeout")
@@ -24,6 +28,7 @@ var errNoWatchdog = errors.New("systemd announced no watchdog timeout")
 type notifySocket interface {
 	io.Closer
 	io.Writer
+	SetWriteDeadline(time.Time) error
 }
 
 func watchdogInterval() (time.Duration, error) {
@@ -31,12 +36,24 @@ func watchdogInterval() (time.Duration, error) {
 	if raw == "" {
 		return 0, errNoWatchdog
 	}
+	if owner := os.Getenv("WATCHDOG_PID"); owner != "" {
+		pid, err := strconv.Atoi(owner)
+		if err != nil || pid <= 0 {
+			return 0, fmt.Errorf("malformed WATCHDOG_PID %q", owner)
+		}
+		if pid != os.Getpid() {
+			return 0, errNoWatchdog
+		}
+	}
 	micros, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || micros <= 0 {
 		return 0, fmt.Errorf("malformed WATCHDOG_USEC %q", raw)
 	}
+	if micros < minimumWatchdogTime.Microseconds() {
+		return 0, fmt.Errorf("WATCHDOG_USEC %q is below the supported minimum of %s", raw, minimumWatchdogTime)
+	}
 	timeout := min(time.Duration(min(micros, maximumWatchdogTime.Microseconds()))*time.Microsecond, maximumWatchdogTime)
-	return max(timeout/2, minimumPingInterval), nil
+	return timeout / 2, nil
 }
 
 func defaultDialNotify(ctx context.Context, socket string) (notifySocket, error) {
@@ -54,10 +71,24 @@ func notifySocketPath() (string, error) {
 	if raw == "" {
 		return "", nil
 	}
-	if strings.ContainsAny(raw, "\n\r") || (raw[0] != '/' && raw[0] != '@') {
+	if !validNotifySocket(raw) {
 		return "", fmt.Errorf("malformed NOTIFY_SOCKET %q", raw)
 	}
 	return raw, nil
+}
+
+func validNotifySocket(socket string) bool {
+	if strings.ContainsFunc(socket, unicode.IsControl) || len(socket) > maxNotifySocketPath {
+		return false
+	}
+	switch socket[0] {
+	case '/':
+		return len(socket) > 1 && filepath.Clean(socket) == socket
+	case '@':
+		return len(socket) > 1
+	default:
+		return false
+	}
 }
 
 func sdNotify(ctx context.Context, state string) error {
@@ -70,12 +101,29 @@ func sdNotify(ctx context.Context, state string) error {
 	if err != nil {
 		return err
 	}
-	_, writeErr := fmt.Fprintln(connection, state)
+	writeErr := connection.SetWriteDeadline(notifyDeadline(ctx))
+	if writeErr == nil {
+		_, writeErr = fmt.Fprintln(connection, state)
+	}
 	closeErr := connection.Close()
 	if writeErr != nil || closeErr != nil {
 		return fmt.Errorf("send %q to the notify socket: %w", state, errors.Join(writeErr, closeErr))
 	}
 	return nil
+}
+
+func notifyDeadline(ctx context.Context) time.Time {
+	deadline := time.Now().Add(notifyTimeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		return ctxDeadline
+	}
+	return deadline
+}
+
+var monotonicOrigin = time.Now()
+
+func monotonicNanos() int64 {
+	return int64(time.Since(monotonicOrigin)) + 1
 }
 
 type liveness struct {
@@ -86,30 +134,30 @@ type liveness struct {
 }
 
 func (l *liveness) touchAudit() {
-	l.audit.Store(time.Now().UnixNano())
+	l.audit.Store(monotonicNanos())
 }
 
 func (l *liveness) touchLoad() {
-	l.load.Store(time.Now().UnixNano())
+	l.load.Store(monotonicNanos())
 }
 
 func (l *liveness) touchKernel() {
-	l.kernel.Store(time.Now().UnixNano())
+	l.kernel.Store(monotonicNanos())
 }
 
 func (l *liveness) requireKernel() {
 	l.kernelRequired.Store(true)
 }
 
-func (l *liveness) healthy(now time.Time, staleAfter time.Duration) bool {
+func (l *liveness) healthy(now int64, staleAfter time.Duration) bool {
 	if !advancing(l.load.Load(), now, staleAfter) || !advancing(l.audit.Load(), now, staleAfter) {
 		return false
 	}
 	return !l.kernelRequired.Load() || advancing(l.kernel.Load(), now, staleAfter)
 }
 
-func advancing(last int64, now time.Time, staleAfter time.Duration) bool {
-	return last != 0 && now.Sub(time.Unix(0, last)) <= staleAfter
+func advancing(last, now int64, staleAfter time.Duration) bool {
+	return last != 0 && time.Duration(now-last) <= staleAfter
 }
 
 func runWatchdog(ctx context.Context, notify func(context.Context, string) error, interval time.Duration, alive *liveness, staleAfter time.Duration) {
@@ -123,8 +171,8 @@ func runWatchdog(ctx context.Context, notify func(context.Context, string) error
 		select {
 		case <-ctx.Done():
 			return
-		case now := <-ticker.C:
-			if !alive.healthy(now, staleAfter) {
+		case <-ticker.C:
+			if !alive.healthy(monotonicNanos(), staleAfter) {
 				slog.Warn("a monitor stopped reporting progress, withholding the watchdog ping")
 				continue
 			}
@@ -132,5 +180,13 @@ func runWatchdog(ctx context.Context, notify func(context.Context, string) error
 				slog.Error("watchdog ping failed", "error", err)
 			}
 		}
+	}
+}
+
+func notifyStopping(ctx context.Context, timeout time.Duration, notify func(context.Context, string) error) {
+	bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancel()
+	if err := notify(bounded, "STOPPING=1"); err != nil {
+		slog.Warn("systemd could not be notified about the shutdown", "error", err)
 	}
 }

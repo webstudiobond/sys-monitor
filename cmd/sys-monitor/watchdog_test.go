@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -19,7 +22,8 @@ func TestWatchdogInterval(t *testing.T) {
 	}{
 		{name: "unset", wantErr: "no watchdog timeout"},
 		{name: "sixty seconds", raw: "60000000", want: 30 * time.Second},
-		{name: "below the floor", raw: "500000", want: minimumPingInterval},
+		{name: "two seconds", raw: "2000000", want: time.Second},
+		{name: "below the minimum", raw: "1500000", wantErr: `WATCHDOG_USEC "1500000" is below the supported minimum of 2s`},
 		{name: "capped", raw: "9223372036854775807", want: maximumWatchdogTime / 2},
 		{name: "not a number", raw: "soon", wantErr: `malformed WATCHDOG_USEC "soon"`},
 		{name: "zero", raw: "0", wantErr: `malformed WATCHDOG_USEC "0"`},
@@ -28,24 +32,43 @@ func TestWatchdogInterval(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("WATCHDOG_USEC", tc.raw)
+			t.Setenv("WATCHDOG_PID", "")
 
 			got, err := watchdogInterval()
-			switch {
-			case tc.wantErr != "":
-				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-					t.Fatalf("expected %q, got %v", tc.wantErr, err)
-				}
-			case err != nil:
-				t.Fatalf("unexpected error: %v", err)
-			case got != tc.want:
-				t.Fatalf("expected %s, got %s", tc.want, got)
-			}
+			assertOutcome(t, got, err, tc.want, tc.wantErr)
+		})
+	}
+}
+
+func TestWatchdogIntervalChecksWatchdogPID(t *testing.T) {
+	t.Setenv("WATCHDOG_USEC", "60000000")
+
+	tests := []struct {
+		name    string
+		raw     string
+		wantErr string
+		want    time.Duration
+	}{
+		{name: "own process", raw: strconv.Itoa(os.Getpid()), want: 30 * time.Second},
+		{name: "another process", raw: "1", wantErr: "no watchdog timeout"},
+		{name: "not a number", raw: "systemd", wantErr: `malformed WATCHDOG_PID "systemd"`},
+		{name: "zero", raw: "0", wantErr: `malformed WATCHDOG_PID "0"`},
+		{name: "negative", raw: "-1", wantErr: `malformed WATCHDOG_PID "-1"`},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("WATCHDOG_PID", tc.raw)
+
+			got, err := watchdogInterval()
+			assertOutcome(t, got, err, tc.want, tc.wantErr)
 		})
 	}
 }
 
 func TestWatchdogIsOptional(t *testing.T) {
 	t.Setenv("WATCHDOG_USEC", "")
+	t.Setenv("WATCHDOG_PID", "1")
 
 	if _, err := watchdogInterval(); !errors.Is(err, errNoWatchdog) {
 		t.Fatalf("expected the optional watchdog error, got %v", err)
@@ -53,17 +76,16 @@ func TestWatchdogIsOptional(t *testing.T) {
 }
 
 func TestNotifySocketPath(t *testing.T) {
+	longest := "/" + strings.Repeat("n", maxNotifySocketPath-1)
 	tests := []struct {
-		name    string
-		raw     string
-		wantErr string
-		want    string
+		name string
+		raw  string
+		want string
 	}{
 		{name: "unset"},
 		{name: "filesystem socket", raw: "/run/user/0/notify", want: "/run/user/0/notify"},
 		{name: "abstract socket", raw: "@org.freedesktop.systemd1", want: "@org.freedesktop.systemd1"},
-		{name: "relative path", raw: "relative/notify", wantErr: "malformed NOTIFY_SOCKET"},
-		{name: "line break", raw: "/run/\nnotify", wantErr: "malformed NOTIFY_SOCKET"},
+		{name: "longest socket", raw: longest, want: longest},
 	}
 
 	for _, tc := range tests {
@@ -71,26 +93,51 @@ func TestNotifySocketPath(t *testing.T) {
 			t.Setenv("NOTIFY_SOCKET", tc.raw)
 
 			got, err := notifySocketPath()
-			switch {
-			case tc.wantErr != "":
-				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-					t.Fatalf("expected %q, got %v", tc.wantErr, err)
-				}
-			case err != nil:
-				t.Fatalf("unexpected error: %v", err)
-			case got != tc.want:
-				t.Fatalf("expected %q, got %q", tc.want, got)
+			assertOutcome(t, got, err, tc.want, "")
+		})
+	}
+}
+
+func TestNotifySocketPathRejectsMalformedSockets(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{name: "relative path", raw: "relative/notify"},
+		{name: "line break", raw: "/run/\nnotify"},
+		{name: "carriage return", raw: "/run/\rnotify"},
+		{name: "tab", raw: "/run/\tnotify"},
+		{name: "escape sequence", raw: "/run/\x1b[31mnotify"},
+		{name: "root directory", raw: "/"},
+		{name: "empty abstract name", raw: "@"},
+		{name: "vsock address", raw: "vsock:2:1"},
+		{name: "parent segment", raw: "/run/../run/notify"},
+		{name: "current segment", raw: "/run/./notify"},
+		{name: "double slash", raw: "/run//notify"},
+		{name: "trailing slash", raw: "/run/notify/"},
+		{name: "too long", raw: "/" + strings.Repeat("n", maxNotifySocketPath)},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("NOTIFY_SOCKET", tc.raw)
+
+			_, err := notifySocketPath()
+			if err == nil || !strings.Contains(err.Error(), "malformed NOTIFY_SOCKET") {
+				t.Fatalf("expected the malformed socket to be rejected, got %v", err)
 			}
 		})
 	}
 }
 
 type fakeNotifySocket struct {
-	writeErr error
-	closeErr error
-	origin   string
-	written  strings.Builder
-	closed   bool
+	deadline    time.Time
+	origin      string
+	writeErr    error
+	closeErr    error
+	deadlineErr error
+	written     strings.Builder
+	closed      bool
 }
 
 func (s *fakeNotifySocket) Write(data []byte) (int, error) {
@@ -98,6 +145,14 @@ func (s *fakeNotifySocket) Write(data []byte) (int, error) {
 		return 0, s.writeErr
 	}
 	return s.written.Write(data)
+}
+
+func (s *fakeNotifySocket) SetWriteDeadline(deadline time.Time) error {
+	if s.deadlineErr != nil {
+		return s.deadlineErr
+	}
+	s.deadline = deadline
+	return nil
 }
 
 func (s *fakeNotifySocket) Close() error {
@@ -190,28 +245,75 @@ func TestSdNotifyPropagatesDialFailure(t *testing.T) {
 	}
 }
 
+func TestSdNotifyBoundsEveryWrite(t *testing.T) {
+	useFakeNotifySocket(t)
+	t.Setenv("NOTIFY_SOCKET", "/run/systemd/notify")
+
+	t.Run("by the socket timeout", func(t *testing.T) {
+		current := &fakeNotifySocket{}
+		dialedSocket = current
+
+		before := time.Now()
+		err := sdNotify(t.Context(), "READY=1")
+		after := time.Now()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if current.deadline.Before(before.Add(notifyTimeout)) || current.deadline.After(after.Add(notifyTimeout)) {
+			t.Fatalf("expected a write deadline %s from now, got %v", notifyTimeout, current.deadline)
+		}
+	})
+
+	t.Run("by an earlier context deadline", func(t *testing.T) {
+		current := &fakeNotifySocket{}
+		dialedSocket = current
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		limit, _ := ctx.Deadline()
+
+		err := sdNotify(ctx, "READY=1")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !current.deadline.Equal(limit) {
+			t.Fatalf("expected the context deadline %v to bound the write, got %v", limit, current.deadline)
+		}
+	})
+}
+
+func TestSdNotifyDoesNotWriteWithoutADeadline(t *testing.T) {
+	useFakeNotifySocket(t)
+	t.Setenv("NOTIFY_SOCKET", "/run/systemd/notify")
+	current := &fakeNotifySocket{deadlineErr: errSocketClosed, closeErr: errChannelDown}
+	dialedSocket = current
+
+	err := sdNotify(t.Context(), "READY=1")
+	if !errors.Is(err, errSocketClosed) || !errors.Is(err, errChannelDown) || current.written.Len() != 0 || !current.closed {
+		t.Fatalf("expected the deadline and close failures without a write, got %v and %+v", err, current)
+	}
+}
+
 func TestLivenessNeedsFreshProofFromEveryMonitor(t *testing.T) {
 	t.Parallel()
 
-	now := time.Now()
 	var silent liveness
-	if silent.healthy(now, time.Minute) {
+	if silent.healthy(monotonicNanos(), time.Minute) {
 		t.Fatal("expected monitors that never reported to count as silent")
 	}
 
 	var alive liveness
 	alive.touchLoad()
 	alive.touchAudit()
-	if !alive.healthy(time.Now(), time.Minute) {
+	if !alive.healthy(monotonicNanos(), time.Minute) {
 		t.Fatal("expected fresh monitors to count as alive")
 	}
-	if alive.healthy(now.Add(2*time.Minute), time.Minute) {
+	if alive.healthy(monotonicNanos()+int64(2*time.Minute), time.Minute) {
 		t.Fatal("expected stale monitors to count as silent")
 	}
 
 	var half liveness
 	half.touchLoad()
-	if half.healthy(time.Now(), time.Minute) {
+	if half.healthy(monotonicNanos(), time.Minute) {
 		t.Fatal("expected one silent monitor to hold the watchdog back")
 	}
 
@@ -219,16 +321,71 @@ func TestLivenessNeedsFreshProofFromEveryMonitor(t *testing.T) {
 	tracked.touchLoad()
 	tracked.touchAudit()
 	tracked.requireKernel()
-	if tracked.healthy(time.Now(), time.Minute) {
+	if tracked.healthy(monotonicNanos(), time.Minute) {
 		t.Fatal("expected a silent kernel stream to hold the watchdog back once it is required")
 	}
 	tracked.touchKernel()
-	if !tracked.healthy(time.Now(), time.Minute) {
+	if !tracked.healthy(monotonicNanos(), time.Minute) {
 		t.Fatal("expected a fresh kernel stream to count as alive")
 	}
 	tracked.kernel.Store(0)
-	if tracked.healthy(time.Now(), time.Minute) {
+	if tracked.healthy(monotonicNanos(), time.Minute) {
 		t.Fatal("expected a required kernel stream that never reported to count as silent")
+	}
+}
+
+func TestLivenessStampsMonotonicOffsets(t *testing.T) {
+	t.Parallel()
+
+	var alive liveness
+	alive.touchLoad()
+	alive.touchAudit()
+	alive.touchKernel()
+
+	stamps := []struct {
+		name  string
+		value int64
+	}{
+		{name: "load", value: alive.load.Load()},
+		{name: "audit", value: alive.audit.Load()},
+		{name: "kernel", value: alive.kernel.Load()},
+	}
+	for _, stamp := range stamps {
+		if stamp.value < 1 || stamp.value >= int64(time.Hour) {
+			t.Fatalf("expected the %s stamp to be a monotonic offset below an hour, got %d", stamp.name, stamp.value)
+		}
+	}
+}
+
+func TestNotifyStoppingOutlivesTheDaemonContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	recorder := newNotifyRecorder()
+
+	notifyStopping(ctx, time.Second, recorder.notify)
+	if got := recorder.recorded(); !slices.Equal(got, []string{"STOPPING=1"}) {
+		t.Fatalf("expected STOPPING=1 to be sent after the daemon context was canceled, got %v", got)
+	}
+}
+
+func TestNotifyStoppingAbandonsAStuckNotification(t *testing.T) {
+	logs := captureLogs(t)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		notifyStopping(t.Context(), 20*time.Millisecond, func(ctx context.Context, _ string) error {
+			<-ctx.Done()
+			return ctx.Err()
+		})
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected the stuck notification to be abandoned")
+	}
+	if !strings.Contains(logs.String(), "systemd could not be notified about the shutdown") {
+		t.Fatalf("expected the abandoned notification to be logged, got %q", logs.String())
 	}
 }
 
@@ -283,10 +440,14 @@ func TestRunWatchdogSurvivesNotifyFailure(t *testing.T) {
 
 func TestHostEnvironmentUsesTheSystemdSocket(t *testing.T) {
 	t.Setenv("NOTIFY_SOCKET", "")
+	t.Setenv("WATCHDOG_USEC", "")
 
 	env := hostEnvironment(nil)
 	if err := env.notify(t.Context(), "READY=1"); err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, err := env.watchdogInterval(); !errors.Is(err, errNoWatchdog) {
+		t.Fatalf("expected the systemd watchdog to be wired in, got %v", err)
 	}
 	if env.statePath == "" || env.housekeeping != housekeepingInterval || env.staleAfter != progressStaleAfter {
 		t.Fatalf("unexpected host defaults: %+v", env)

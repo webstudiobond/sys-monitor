@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -13,13 +12,9 @@ import (
 	"github.com/webstudiobond/sys-monitor/internal/config"
 	"github.com/webstudiobond/sys-monitor/internal/notify"
 	"github.com/webstudiobond/sys-monitor/internal/ntp"
-	"github.com/webstudiobond/sys-monitor/internal/state"
 )
 
-const (
-	heartbeatStaleAfter = 5 * time.Minute
-	testTitle           = "🧪 Test High Load: "
-)
+const testTitle = "🧪 Test High Load: "
 
 func runConfigCmd(ctx context.Context, args []string, out, errOut io.Writer, env *environment) error {
 	if len(args) < 1 {
@@ -236,89 +231,4 @@ func runTestNotifyCmd(ctx context.Context, args []string, out io.Writer, env *en
 	}
 	writeFormatted(out, "test notification delivered to %s\n", strings.Join(dispatcher.Names(), ", "))
 	return nil
-}
-
-func runHealthcheckCmd(ctx context.Context, args []string, out io.Writer, env *environment) error {
-	help, err := parseArguments("healthcheck", args, out)
-	if err != nil || help {
-		return err
-	}
-
-	settings, err := env.loadConfig(ctx)
-	if err != nil {
-		return fmt.Errorf("load configuration: %w", err)
-	}
-	now := env.now()
-	saved, err := state.Load(env.statePath)
-	if err != nil {
-		message := unreadableStateMessage(settings.ServerName, err, now, settings)
-		if sendErr := notify.NewDispatcher(buildRouting(&settings.Routing), env.senders(settings)...).Send(ctx, message); sendErr != nil {
-			return fmt.Errorf("read daemon state: %w", errors.Join(err, fmt.Errorf("send daemon state alert: %w", sendErr)))
-		}
-		slog.Error("daemon state is unreadable, alert delivered", "error", err)
-		writeFormatted(out, "daemon state is unreadable, alert delivered\n")
-		return fmt.Errorf("read daemon state: %w", err)
-	}
-
-	if !saved.SavedAt.IsZero() && now.Sub(saved.SavedAt) <= heartbeatStaleAfter {
-		writeFormatted(out, "daemon heartbeat is fresh, saved at %s\n", saved.SavedAt.Format(time.DateTime))
-		return nil
-	}
-
-	message := silentDaemonMessage(settings.ServerName, saved.SavedAt, now, settings)
-	if err := notify.NewDispatcher(buildRouting(&settings.Routing), env.senders(settings)...).Send(ctx, message); err != nil {
-		return fmt.Errorf("send daemon heartbeat alert: %w", err)
-	}
-	slog.Warn("daemon heartbeat is stale, alert sent", "saved_at", saved.SavedAt)
-	writeFormatted(out, "daemon heartbeat is stale, alert delivered\n")
-	return nil
-}
-
-func healthcheckTitle(server string) string {
-	return "⚠ sys-monitor: " + server
-}
-
-func silentDaemonMessage(server string, savedAt, now time.Time, settings *config.Config) notify.Message {
-	status := "The monitoring daemon has never reported a heartbeat."
-	if !savedAt.IsZero() {
-		status = fmt.Sprintf("The monitoring daemon has not reported for %s, the last heartbeat was at %s.",
-			now.Sub(savedAt).Round(time.Second), savedAt.Format(time.DateTime))
-	}
-	return notify.Message{
-		Category: notify.CategoryHealthcheck,
-		Title:    healthcheckTitle(server),
-		Body: fmt.Sprintf("Alert Time: %s\n\n%s\n%s are not monitored until it is back.",
-			now.Format(time.DateTime), status, unmonitored(settings)),
-	}
-}
-
-func unreadableStateMessage(server string, cause error, now time.Time, settings *config.Config) notify.Message {
-	return notify.Message{
-		Category: notify.CategoryHealthcheck,
-		Title:    healthcheckTitle(server),
-		Body: fmt.Sprintf("Alert Time: %s\n\nThe monitoring daemon state cannot be read: %v.\n%s may not be monitored properly until it is checked.",
-			now.Format(time.DateTime), cause, unmonitored(settings)),
-	}
-}
-
-func unmonitored(settings *config.Config) string {
-	monitored := make([]string, 0, 5)
-	monitored = append(monitored, "SSH logins")
-	if settings.OOM.Enabled {
-		monitored = append(monitored, "OOM kills")
-	}
-	if settings.Storage.Enabled {
-		monitored = append(monitored, "storage errors")
-	}
-	if settings.NTP.Enabled {
-		monitored = append(monitored, "clock synchronization")
-	}
-	monitored = append(monitored, "the load average")
-
-	last := len(monitored) - 1
-	conjunction := " and "
-	if last > 1 {
-		conjunction = ", and "
-	}
-	return strings.Join(monitored[:last], ", ") + conjunction + monitored[last]
 }

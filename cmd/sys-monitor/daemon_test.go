@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -197,8 +198,6 @@ func TestKernelMonitorFeedsEveryConsumerFromOneJournal(t *testing.T) {
 }
 
 func TestRunDaemonStartsBothMonitorsAndNotifiesSystemd(t *testing.T) {
-	t.Setenv("WATCHDOG_USEC", "")
-
 	rig := newTestRig(t, testConfig())
 	stop := rig.runUntilCanceled(t)
 
@@ -238,18 +237,16 @@ func TestRunDaemonFailsWithoutConfiguration(t *testing.T) {
 }
 
 func TestRunDaemonPingsTheWatchdogWhileMonitorsProgress(t *testing.T) {
-	t.Setenv("WATCHDOG_USEC", "20000")
-
 	rig := newTestRig(t, testConfig())
+	rig.env.watchdogInterval = fastWatchdog
 	rig.runUntilCanceled(t)
 
 	rig.notify.await(t, "WATCHDOG=1")
 }
 
 func TestRunDaemonWithholdsWatchdogPingsFromSilentMonitor(t *testing.T) {
-	t.Setenv("WATCHDOG_USEC", "20000")
-
 	rig := newTestRig(t, testConfig())
+	rig.env.watchdogInterval = fastWatchdog
 	rig.audit.progress = false
 	rig.runUntilCanceled(t)
 
@@ -261,8 +258,6 @@ func TestRunDaemonWithholdsWatchdogPingsFromSilentMonitor(t *testing.T) {
 }
 
 func TestRunDaemonStartsKernelMonitorForEveryEnabledConsumer(t *testing.T) {
-	t.Setenv("WATCHDOG_USEC", "")
-
 	tests := []struct {
 		name       string
 		oom        bool
@@ -310,8 +305,6 @@ func TestRunDaemonStartsKernelMonitorForEveryEnabledConsumer(t *testing.T) {
 }
 
 func TestRunDaemonStartsRebootMonitorOnlyWhenEnabled(t *testing.T) {
-	t.Setenv("WATCHDOG_USEC", "")
-
 	enabled := newTestRig(t, testConfig())
 	stop := enabled.runUntilCanceled(t)
 	select {
@@ -344,8 +337,6 @@ func TestRunDaemonStartsRebootMonitorOnlyWhenEnabled(t *testing.T) {
 }
 
 func TestRunDaemonRunsTheHostRebootMonitor(t *testing.T) {
-	t.Setenv("WATCHDOG_USEC", "")
-
 	rig := newTestRig(t, testConfig())
 	rig.env.newReboot = defaultRebootMonitor
 
@@ -367,12 +358,11 @@ func TestRunDaemonWithholdsWatchdogPingsFromSilentKernelMonitor(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("WATCHDOG_USEC", "20000")
-
 			settings := testConfig()
 			settings.OOM.Enabled = tc.oom
 			settings.Storage.Enabled = tc.storage
 			rig := newTestRig(t, settings)
+			rig.env.watchdogInterval = fastWatchdog
 			rig.kernel.progress = false
 			rig.runUntilCanceled(t)
 
@@ -386,12 +376,11 @@ func TestRunDaemonWithholdsWatchdogPingsFromSilentKernelMonitor(t *testing.T) {
 }
 
 func TestRunDaemonPingsTheWatchdogWithoutKernelConsumers(t *testing.T) {
-	t.Setenv("WATCHDOG_USEC", "20000")
-
 	settings := testConfig()
 	settings.OOM = config.OOMConfig{}
 	settings.Storage = config.StorageConfig{}
 	rig := newTestRig(t, settings)
+	rig.env.watchdogInterval = fastWatchdog
 	rig.runUntilCanceled(t)
 
 	rig.notify.await(t, "WATCHDOG=1")
@@ -400,8 +389,6 @@ func TestRunDaemonPingsTheWatchdogWithoutKernelConsumers(t *testing.T) {
 func TestRunWithDaemonFlagsStartsTheDaemon(t *testing.T) {
 	for _, flag := range []string{"-d", "--daemon"} {
 		t.Run(flag, func(t *testing.T) {
-			t.Setenv("WATCHDOG_USEC", "")
-
 			rig := newTestRig(t, testConfig())
 			rig.runUntilFlagged(t, flag)
 
@@ -427,8 +414,6 @@ func TestRunWithoutArgumentsPrintsVersionAndUsage(t *testing.T) {
 }
 
 func TestRunDaemonStartsDiskMonitorOnlyWhenAlertsConfigured(t *testing.T) {
-	t.Setenv("WATCHDOG_USEC", "")
-
 	tests := []struct {
 		name      string
 		wantPaths []string
@@ -481,8 +466,6 @@ func TestRunDaemonStartsDiskMonitorOnlyWhenAlertsConfigured(t *testing.T) {
 }
 
 func TestRunDaemonStartsMountModesOnlyWhenActive(t *testing.T) {
-	t.Setenv("WATCHDOG_USEC", "")
-
 	tests := []struct {
 		name     string
 		mounts   []config.DiskMountConfig
@@ -535,8 +518,6 @@ func TestRunDaemonStartsMountModesOnlyWhenActive(t *testing.T) {
 }
 
 func TestRunDaemonStartsNTPMonitorOnlyWhenEnabled(t *testing.T) {
-	t.Setenv("WATCHDOG_USEC", "")
-
 	tests := []struct {
 		name string
 		ntp  config.NTPConfig
@@ -581,8 +562,6 @@ func TestRunDaemonStartsNTPMonitorOnlyWhenEnabled(t *testing.T) {
 }
 
 func TestRunDaemonStartsPendingRebootMonitorOnlyWhenEnabled(t *testing.T) {
-	t.Setenv("WATCHDOG_USEC", "")
-
 	tests := []struct {
 		name     string
 		required config.RebootRequiredConfig
@@ -627,8 +606,6 @@ func TestRunDaemonStartsPendingRebootMonitorOnlyWhenEnabled(t *testing.T) {
 }
 
 func TestRunDaemonLeavesHiddenMountsOutOfEveryMonitor(t *testing.T) {
-	t.Setenv("WATCHDOG_USEC", "")
-
 	now := time.Date(2026, time.June, 1, 12, 0, 0, 0, time.UTC)
 	root := config.DiskMountConfig{Path: "/"}
 	hiddenMount := config.DiskMountConfig{Path: sandboxMountAt(2), ThresholdPct: 85}
@@ -677,8 +654,6 @@ func TestRunDaemonLeavesHiddenMountsOutOfEveryMonitor(t *testing.T) {
 }
 
 func TestRunDaemonKeepsEveryMountWhenTheMountTableIsUnreadable(t *testing.T) {
-	t.Setenv("WATCHDOG_USEC", "")
-
 	settings := testConfig()
 	settings.Disk.Mounts = []config.DiskMountConfig{{Path: "/"}, {Path: sandboxMountAt(2), ThresholdPct: 85}}
 	rig := newTestRig(t, settings)
@@ -702,8 +677,6 @@ func TestRunDaemonKeepsEveryMountWhenTheMountTableIsUnreadable(t *testing.T) {
 }
 
 func TestRunDaemonKeepsRunningWhenTheHiddenMountsAlertCannotBeSent(t *testing.T) {
-	t.Setenv("WATCHDOG_USEC", "")
-
 	settings := testConfig()
 	settings.Disk.Mounts = []config.DiskMountConfig{{Path: "/"}, {Path: sandboxMountAt(2)}}
 	rig := newTestRig(t, settings)
@@ -724,8 +697,6 @@ func TestRunDaemonKeepsRunningWhenTheHiddenMountsAlertCannotBeSent(t *testing.T)
 }
 
 func TestRunDaemonStartsUnitMonitorOnlyWhenConfigured(t *testing.T) {
-	t.Setenv("WATCHDOG_USEC", "")
-
 	noUnitsRig := newTestRig(t, testConfig())
 	stop := noUnitsRig.runUntilCanceled(t)
 	noUnitsRig.notify.await(t, "READY=1")
@@ -767,6 +738,7 @@ func TestRunDaemonToleratesBrokenSystemdIntegration(t *testing.T) {
 			t.Setenv("WATCHDOG_USEC", tc.watchdog)
 
 			rig := newTestRig(t, testConfig())
+			rig.env.watchdogInterval = watchdogInterval
 			rig.notify.err = tc.notifyErr
 			stop := rig.runUntilCanceled(t)
 
@@ -774,6 +746,31 @@ func TestRunDaemonToleratesBrokenSystemdIntegration(t *testing.T) {
 			assertSystemdHandshake(t, rig, stop)
 		})
 	}
+}
+
+func TestRunDaemonNotifiesStoppingBeforeMonitorsDrain(t *testing.T) {
+	rig := newTestRig(t, testConfig())
+	held := &heldAuditRun{release: make(chan struct{})}
+	rig.env.newAudit = auditFactory(held)
+
+	cancels := make(chan context.CancelFunc, 1)
+	stop := startLoop(t, "daemon", func(parent context.Context) {
+		ctx, cancel := context.WithCancel(parent)
+		defer cancel()
+		cancels <- cancel
+		if err := runDaemon(ctx, rig.env); err != nil {
+			t.Errorf("runDaemon returned %v", err)
+		}
+	})
+	release := sync.OnceFunc(func() { close(held.release) })
+	t.Cleanup(release)
+	cancel := <-cancels
+
+	rig.notify.await(t, "READY=1")
+	cancel()
+	rig.notify.await(t, "STOPPING=1")
+	release()
+	assertSystemdHandshake(t, rig, stop)
 }
 
 func TestHostEnvironmentValidatesWatchedUnitsThroughTheRunner(t *testing.T) {
