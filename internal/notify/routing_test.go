@@ -3,6 +3,9 @@ package notify
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -178,6 +181,64 @@ func TestDispatcherSendReportsFailureWithoutRouting(t *testing.T) {
 	err := NewDispatcher(Routing{}, unrouted).Send(t.Context(), Message{Title: "T", Body: "b"})
 	if err == nil || !strings.Contains(err.Error(), "unrouted") || !errors.Is(err, errSenderDown) {
 		t.Fatalf("expected the failing channel to be named, got %v", err)
+	}
+}
+
+func TestDispatcherQueuesOnlyTransientFailures(t *testing.T) {
+	t.Parallel()
+
+	flakyURL := &url.Error{Op: "Put", URL: "https://telegram.example.org/bot" + fakeBotToken + "/sendMessage", Err: errConnectionReset}
+	tests := []struct {
+		err    error
+		name   string
+		queued bool
+	}{
+		{name: "server error", err: retryable(&statusError{code: http.StatusServiceUnavailable}), queued: true},
+		{name: "network failure", err: retryable(errConnectionReset), queued: true},
+		{name: "redacted network failure", err: redact(fakeBotToken, retryable(flakyURL)), queued: true},
+		{name: "expired send budget", err: retryCanceled(expiredContext(t)), queued: true},
+		{name: "client error", err: &statusError{code: http.StatusBadRequest}},
+		{name: "rejected message", err: fmt.Errorf("telegram api rejected message: %s", "Bad Request: chat not found")},
+		{name: "undecodable reply", err: fmt.Errorf("decode telegram response: %w", errors.New("unexpected end of JSON input"))},
+		{name: "canceled send", err: retryCanceled(canceledContext(t))},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			healthy := &toggleSender{name: "delivering"}
+			failing := &fakeSender{name: "failing", err: tc.err}
+			d := NewDispatcher(Routing{}, healthy, failing)
+			d.EnableRetries()
+
+			if err := d.Send(t.Context(), Message{Category: CategoryAudit, Title: "queued-or-not"}); err != nil {
+				t.Fatalf("expected the healthy peer to deliver, got %v", err)
+			}
+			if _, queued := d.retries.workers["failing"].peek(); queued != tc.queued {
+				t.Fatalf("expected queued=%t for %v, got %t", tc.queued, tc.err, queued)
+			}
+		})
+	}
+}
+
+func TestDispatcherKeepsShutdownCancellationsOutOfTheQueue(t *testing.T) {
+	t.Parallel()
+
+	healthy := &toggleSender{name: "up"}
+	aborting := &failingTransport{err: context.Canceled}
+	tg := newTelegram(&http.Client{Transport: aborting}, "tg", "https://telegram.example.org", fakeBotToken, "-100123")
+	d := NewDispatcher(Routing{}, healthy, tg)
+	d.EnableRetries()
+
+	if err := d.Send(canceledContext(t), Message{Category: CategoryAudit, Title: "shutdown"}); err != nil {
+		t.Fatalf("expected the healthy peer to deliver, got %v", err)
+	}
+	if aborting.calls != 1 {
+		t.Fatalf("expected one aborted request, got %d", aborting.calls)
+	}
+	if _, queued := d.retries.workers["tg"].peek(); queued {
+		t.Fatal("expected a canceled send to stay out of the retry queue")
 	}
 }
 

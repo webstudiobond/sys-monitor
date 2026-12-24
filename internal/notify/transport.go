@@ -16,19 +16,20 @@ import (
 )
 
 const (
-	maxAttempts           = 3
-	maxResponseBody       = 4096
-	maxDrainBytes         = 64 * 1024
-	maxRetryAfter         = 5 * time.Second
-	clientTimeout         = 30 * time.Second
-	dialTimeout           = 10 * time.Second
-	keepAliveInterval     = 30 * time.Second
-	idleConnTimeout       = 90 * time.Second
-	tlsHandshakeTimeout   = 10 * time.Second
-	responseHeaderTimeout = 15 * time.Second
-	expectContinueTimeout = time.Second
-	maxIdleConns          = 20
-	maxIdleConnsPerHost   = 4
+	maxAttempts            = 3
+	maxErrorResponseBody   = 4096
+	maxSuccessResponseBody = 64 * 1024
+	maxDrainBytes          = 64 * 1024
+	maxRetryAfter          = 5 * time.Second
+	clientTimeout          = 30 * time.Second
+	dialTimeout            = 10 * time.Second
+	keepAliveInterval      = 30 * time.Second
+	idleConnTimeout        = 90 * time.Second
+	tlsHandshakeTimeout    = 10 * time.Second
+	responseHeaderTimeout  = 15 * time.Second
+	expectContinueTimeout  = time.Second
+	maxIdleConns           = 20
+	maxIdleConnsPerHost    = 4
 )
 
 var errRetryable = errors.New("retryable failure")
@@ -109,7 +110,11 @@ func retryable(err error) error {
 }
 
 func retryCanceled(ctx context.Context) error {
-	return fmt.Errorf("retry canceled: %w", ctx.Err())
+	err := fmt.Errorf("retry canceled: %w", ctx.Err())
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return retryable(err)
+	}
+	return err
 }
 
 func waitRetry(ctx context.Context, delay time.Duration) error {
@@ -202,29 +207,42 @@ func (t *transport) attempt(build requestBuilder) ([]byte, error) {
 		return nil, retryable(fmt.Errorf("request failed: %w", err))
 	}
 
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody))
-	if readErr == nil && len(body) == maxResponseBody {
+	success := successStatus(resp.StatusCode)
+	limit := maxErrorResponseBody
+	if success {
+		limit = maxSuccessResponseBody
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
+	if readErr == nil && len(body) > limit {
 		drainResponseBody(resp.Body)
 	}
-	closeErr := resp.Body.Close()
-	if readErr != nil {
-		return nil, retryable(fmt.Errorf("read response: %w", readErr))
-	}
-	if closeErr != nil {
-		return nil, retryable(fmt.Errorf("close response: %w", closeErr))
+	if closeErr := resp.Body.Close(); closeErr != nil {
+		slog.Debug("closing the response body failed", "error", closeErr)
 	}
 
-	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
-		return body, nil
+	switch {
+	case !success:
+		return nil, statusFailure(resp.StatusCode, resp.Header, body[:min(len(body), limit)])
+	case readErr != nil:
+		return nil, fmt.Errorf("status %d: response body is unreadable: %w", resp.StatusCode, readErr)
+	case len(body) > limit:
+		return nil, fmt.Errorf("status %d: response body exceeds %d bytes", resp.StatusCode, limit)
 	}
+	return body, nil
+}
 
-	unexpected := &statusError{code: resp.StatusCode, body: string(body)}
-	if resp.StatusCode == http.StatusTooManyRequests {
-		unexpected.retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
-		return nil, retryable(unexpected)
+func successStatus(code int) bool {
+	return code >= http.StatusOK && code < http.StatusMultipleChoices
+}
+
+func statusFailure(code int, header http.Header, body []byte) error {
+	unexpected := &statusError{code: code, body: string(body)}
+	if code == http.StatusTooManyRequests {
+		unexpected.retryAfter = parseRetryAfter(header.Get("Retry-After"), time.Now())
+		return retryable(unexpected)
 	}
-	if resp.StatusCode >= http.StatusInternalServerError {
-		return nil, retryable(unexpected)
+	if code >= http.StatusInternalServerError {
+		return retryable(unexpected)
 	}
-	return nil, unexpected
+	return unexpected
 }

@@ -168,11 +168,22 @@ func TestExchangeStopsRetryingWhenContextCanceled(t *testing.T) {
 	recorder.onHit = cancel
 
 	_, err := probeExchange(ctx, recorder.client())
-	if err == nil || !strings.Contains(err.Error(), "retry canceled") || !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected the canceled context to stop the retry, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "retry canceled") || !errors.Is(err, context.Canceled) || errors.Is(err, errRetryable) {
+		t.Fatalf("expected the canceled context to stop the retry without a transient marker, got %v", err)
 	}
 	if got := len(recorder.recorded()); got != 1 {
 		t.Fatalf("expected a single attempt, got %d", got)
+	}
+}
+
+func TestExchangeKeepsAnExpiredBudgetTransient(t *testing.T) {
+	t.Parallel()
+
+	recorder := newRecorder(http.StatusServiceUnavailable)
+
+	_, err := probeExchange(expiredContext(t), recorder.client())
+	if err == nil || !strings.Contains(err.Error(), "retry canceled") || !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, errRetryable) {
+		t.Fatalf("expected an expired send budget to stay a transient failure, got %v", err)
 	}
 }
 
@@ -208,8 +219,18 @@ func TestWaitRetryStopsOnCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	if err := waitRetry(ctx, time.Hour); err == nil || !strings.Contains(err.Error(), "retry canceled") || !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected the canceled context to end the wait, got %v", err)
+	err := waitRetry(ctx, time.Hour)
+	if err == nil || !strings.Contains(err.Error(), "retry canceled") || !errors.Is(err, context.Canceled) || errors.Is(err, errRetryable) {
+		t.Fatalf("expected the canceled context to end the wait without a transient marker, got %v", err)
+	}
+}
+
+func TestWaitRetryKeepsAnExpiredDeadlineTransient(t *testing.T) {
+	t.Parallel()
+
+	err := waitRetry(expiredContext(t), time.Hour)
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, errRetryable) {
+		t.Fatalf("expected an expired context to end the wait as a transient failure, got %v", err)
 	}
 }
 
@@ -324,18 +345,19 @@ func (b *trackingBody) Close() error {
 }
 
 type bodyTransport struct {
-	body *trackingBody
+	body   *trackingBody
+	status int
 }
 
 func (t bodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return &http.Response{
-		StatusCode: http.StatusBadGateway,
+		StatusCode: t.status,
 		Body:       t.body,
 		Request:    req,
 	}, nil
 }
 
-func TestExchangeDrainsBoundedResponseBodyBeforeClose(t *testing.T) {
+func TestAttemptDrainsAndCutsTheErrorBody(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
@@ -343,8 +365,8 @@ func TestExchangeDrainsBoundedResponseBodyBeforeClose(t *testing.T) {
 		size     int
 		wantRead int
 	}{
-		{name: "moderately oversized body drained to EOF", size: maxResponseBody + 2048, wantRead: maxResponseBody + 2048},
-		{name: "huge body capped at drain limit", size: maxResponseBody + maxDrainBytes + 1024, wantRead: maxResponseBody + maxDrainBytes},
+		{name: "moderately oversized body drained to EOF", size: maxErrorResponseBody + 2048, wantRead: maxErrorResponseBody + 2048},
+		{name: "huge body capped at drain limit", size: maxErrorResponseBody + 1 + maxDrainBytes + 1024, wantRead: maxErrorResponseBody + 1 + maxDrainBytes},
 	}
 
 	for _, tc := range cases {
@@ -352,7 +374,7 @@ func TestExchangeDrainsBoundedResponseBodyBeforeClose(t *testing.T) {
 			t.Parallel()
 
 			body := &trackingBody{remaining: tc.size}
-			tr := newTransport(&http.Client{Transport: bodyTransport{body: body}})
+			tr := newTransport(&http.Client{Transport: bodyTransport{status: http.StatusBadGateway, body: body}})
 			tr.sleep = func(context.Context, time.Duration) error { return nil }
 
 			_, err := tr.attempt(probeRequest(t.Context(), "https://drain.example.net"))
@@ -365,6 +387,50 @@ func TestExchangeDrainsBoundedResponseBodyBeforeClose(t *testing.T) {
 			if body.readBytes != tc.wantRead {
 				t.Fatalf("expected %d drained bytes, got %d", tc.wantRead, body.readBytes)
 			}
+			statusErr, ok := errors.AsType[*statusError](err)
+			if !ok || len(statusErr.body) != maxErrorResponseBody {
+				bodyLen := 0
+				if ok {
+					bodyLen = len(statusErr.body)
+				}
+				t.Fatalf("expected the error body to be cut to %d bytes, got %d, err %v", maxErrorResponseBody, bodyLen, err)
+			}
+		})
+	}
+}
+
+func TestAttemptReturnsWholeSuccessBodyUpToTheLimit(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		size    int
+		wantErr bool
+	}{
+		{name: "body far above the error cap", size: 2 * maxErrorResponseBody},
+		{name: "body at the success cap", size: maxSuccessResponseBody},
+		{name: "body one byte over the success cap", size: maxSuccessResponseBody + 1, wantErr: true},
+		{name: "huge body", size: maxSuccessResponseBody + 4096, wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			body := &trackingBody{remaining: tc.size}
+			tr := newTransport(&http.Client{Transport: bodyTransport{status: http.StatusOK, body: body}})
+
+			got, err := tr.attempt(probeRequest(t.Context(), "https://success.example.com"))
+			if !tc.wantErr {
+				if err != nil || len(got) != tc.size {
+					t.Fatalf("expected the whole %d-byte body, got %d bytes, %v", tc.size, len(got), err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "exceeds") || errors.Is(err, errRetryable) {
+				t.Fatalf("expected an oversized success body to fail without a retry, got %d bytes, %v", len(got), err)
+			}
+			if !body.closed || body.readBytes != tc.size {
+				t.Fatalf("expected the closed body to be consumed to the drain limit, read %d of %d, closed %t", body.readBytes, tc.size, body.closed)
+			}
 		})
 	}
 }
@@ -373,6 +439,7 @@ type failingBody struct {
 	closeErr  error
 	readErr   error
 	remaining int
+	closed    bool
 }
 
 func (b *failingBody) Read(p []byte) (int, error) {
@@ -388,44 +455,87 @@ func (b *failingBody) Read(p []byte) (int, error) {
 }
 
 func (b *failingBody) Close() error {
+	b.closed = true
 	return b.closeErr
 }
 
 type failingBodyTransport struct {
-	body *failingBody
+	body   *failingBody
+	status int
 }
 
 func (t failingBodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return &http.Response{
-		StatusCode: http.StatusBadGateway,
+		StatusCode: t.status,
 		Body:       t.body,
 		Request:    req,
 	}, nil
 }
 
-func TestAttemptSurfacesResponseBodyFailures(t *testing.T) {
+func TestAttemptIgnoresCloseErrorOnceTheBodyIsRead(t *testing.T) {
 	t.Parallel()
 
-	errBodyRead := errors.New("response stream broke")
-	errBodyClose := errors.New("response close failed")
 	tests := []struct {
-		body     *failingBody
-		name     string
-		wantErr  error
-		wantText string
+		name   string
+		status int
 	}{
-		{body: &failingBody{readErr: errBodyRead}, name: "read failure", wantErr: errBodyRead, wantText: "read response"},
-		{body: &failingBody{readErr: io.EOF, closeErr: errBodyClose}, name: "close failure", wantErr: errBodyClose, wantText: "close response"},
+		{name: "success status", status: http.StatusOK},
+		{name: "error status", status: http.StatusBadGateway},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			client := &http.Client{Transport: failingBodyTransport{body: tc.body}}
-			_, err := newTransport(client).attempt(probeRequest(t.Context(), "https://body-failure.example.com"))
-			if err == nil || !strings.Contains(err.Error(), tc.wantText) || !errors.Is(err, tc.wantErr) || !errors.Is(err, errRetryable) {
-				t.Fatalf("expected the retryable %s failure to surface, got %v", tc.wantText, err)
+			errClose := errors.New("response close failed")
+			body := &failingBody{readErr: io.EOF, closeErr: errClose}
+			client := &http.Client{Transport: failingBodyTransport{status: tc.status, body: body}}
+
+			got, err := newTransport(client).attempt(probeRequest(t.Context(), "https://close.example.com"))
+			if tc.status == http.StatusOK {
+				if err != nil || len(got) != 0 {
+					t.Fatalf("expected a complete success reply to stand despite the close error, got %q, %v", got, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "unexpected status 502") {
+				t.Fatalf("expected the error status to surface, got %v", err)
+			}
+			if !body.closed || errors.Is(err, errClose) {
+				t.Fatalf("expected the closed body to keep the close error out of the result, closed %t, err %v", body.closed, err)
+			}
+		})
+	}
+}
+
+func TestAttemptClassifiesUnreadableBodiesByStatus(t *testing.T) {
+	t.Parallel()
+
+	errRead := errors.New("response stream broke")
+	tests := []struct {
+		wantErr   error
+		name      string
+		wantText  string
+		status    int
+		retryable bool
+	}{
+		{name: "success status", status: http.StatusOK, wantErr: errRead, wantText: "status 200: response body is unreadable"},
+		{name: "server error", status: http.StatusServiceUnavailable, wantText: "unexpected status 503", retryable: true},
+		{name: "client error", status: http.StatusBadRequest, wantText: "unexpected status 400"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			body := &failingBody{readErr: errRead}
+			client := &http.Client{Transport: failingBodyTransport{status: tc.status, body: body}}
+
+			_, err := newTransport(client).attempt(probeRequest(t.Context(), "https://unreadable.example.com"))
+			if err == nil || !strings.Contains(err.Error(), tc.wantText) || errors.Is(err, errRetryable) != tc.retryable ||
+				errors.Is(err, errRead) != (tc.wantErr != nil) {
+				t.Fatalf("expected %q with retryable %t, got %v", tc.wantText, tc.retryable, err)
+			}
+			if !body.closed {
+				t.Fatal("expected response body to be closed")
 			}
 		})
 	}
@@ -435,7 +545,7 @@ func TestDrainResponseBodyToleratesBrokenStream(t *testing.T) {
 	t.Parallel()
 
 	errBrokenStream := errors.New("stream broke while draining")
-	body := &failingBody{remaining: maxResponseBody, readErr: errBrokenStream}
+	body := &failingBody{remaining: maxErrorResponseBody, readErr: errBrokenStream}
 
 	drainResponseBody(body)
 

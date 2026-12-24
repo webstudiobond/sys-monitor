@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -203,32 +205,155 @@ func (s *attemptSender) Name() string {
 
 func (s *attemptSender) Send(context.Context, Message) error {
 	s.onSend()
-	return errSenderDown
+	return retryable(errSenderDown)
 }
 
 func startRetryWorker(t *testing.T, sender Sender) (*channelRetryWorker, context.CancelFunc, <-chan struct{}) {
 	t.Helper()
 
-	worker := &channelRetryWorker{
-		sender:    sender,
-		wake:      make(chan struct{}, 1),
-		baseDelay: time.Millisecond,
-	}
+	worker := newRetryWorker(sender, nil)
+	worker.baseDelay = time.Millisecond
+	cancel, done := launchRetryWorker(t, worker)
+	return worker, cancel, done
+}
+
+func launchRetryWorker(t *testing.T, worker *channelRetryWorker) (cancel context.CancelFunc, done <-chan struct{}) {
+	t.Helper()
+
 	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan struct{})
+	finished := make(chan struct{})
 	go func() {
 		worker.run(ctx)
-		close(done)
+		close(finished)
 	}()
 	t.Cleanup(func() {
 		cancel()
 		select {
-		case <-done:
+		case <-finished:
 		case <-time.After(5 * time.Second):
 			t.Error("timed out waiting for the retry worker to stop")
 		}
 	})
-	return worker, cancel, done
+	return cancel, finished
+}
+
+type manualClock struct {
+	ticks atomic.Int64
+}
+
+func (c *manualClock) now() time.Time {
+	return time.Unix(0, c.ticks.Load())
+}
+
+func (c *manualClock) set(at time.Time) {
+	c.ticks.Store(at.UnixNano())
+}
+
+func retryBaseTime() time.Time {
+	return time.Date(2026, time.December, 24, 12, 0, 0, 0, time.UTC)
+}
+
+func awaitIdleWorker(t *testing.T, worker *channelRetryWorker) {
+	t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for !worker.idle() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !worker.idle() {
+		t.Fatal("timed out waiting for the retry queue to drain")
+	}
+}
+
+type scriptedSender struct {
+	calls chan error
+	name  string
+	errs  []error
+	sent  []Message
+	mu    sync.Mutex
+}
+
+func (s *scriptedSender) Name() string {
+	return s.name
+}
+
+func (s *scriptedSender) Send(_ context.Context, msg Message) error {
+	s.mu.Lock()
+	var err error
+	if len(s.errs) > 0 {
+		err = s.errs[0]
+		s.errs = s.errs[1:]
+	}
+	s.sent = append(s.sent, msg)
+	s.mu.Unlock()
+
+	if s.calls != nil {
+		select {
+		case s.calls <- err:
+		default:
+		}
+	}
+	return err
+}
+
+func (s *scriptedSender) titles() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	titles := make([]string, len(s.sent))
+	for i, msg := range s.sent {
+		titles[i] = msg.Title
+	}
+	return titles
+}
+
+func (s *scriptedSender) awaitCall(t *testing.T) error {
+	t.Helper()
+
+	select {
+	case err := <-s.calls:
+		return err
+	case <-time.After(5 * time.Second):
+	}
+	t.Fatal("timed out waiting for the retry attempt")
+	return nil
+}
+
+func telegramMessageEcho(t *testing.T, msg Message) string {
+	t.Helper()
+
+	text := strings.TrimSuffix(strings.TrimPrefix(formatTelegram(msg), "<b>"), "</b>")
+	raw, err := json.Marshal(map[string]any{
+		"ok": true,
+		"result": map[string]any{
+			"message_id": 4711,
+			"from":       map[string]any{"id": 100000001, "is_bot": true, "first_name": "sys-monitor", "username": "sys_monitor_bot"},
+			"chat":       map[string]any{"id": -100123, "title": "ops", "type": "supergroup"},
+			"date":       1790000000,
+			"text":       html.UnescapeString(text),
+			"entities":   []any{map[string]any{"type": "bold", "offset": 0, "length": len(msg.Title)}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal the telegram echo: %v", err)
+	}
+	return string(raw)
+}
+
+func canceledContext(t *testing.T) context.Context {
+	t.Helper()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	return ctx
+}
+
+func expiredContext(t *testing.T) context.Context {
+	t.Helper()
+
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	cancel()
+	return ctx
 }
 
 func assertSecretMasked(t *testing.T, err error, secret string) {

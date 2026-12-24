@@ -163,6 +163,53 @@ func TestTelegramRejectsNonOKOrInvalidJSONResponse(t *testing.T) {
 	}
 }
 
+func TestTelegramAcceptsTheFullMessageEcho(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		body string
+	}{
+		{name: "cyrillic body near the limit", body: strings.Repeat("ж", telegramMaxUTF16-10)},
+		{name: "lines up to the limit", body: strings.Repeat("I/O error, dev dm-0, sector 1\n", 131)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			msg := Message{Title: "🗄 Storage Errors: srv", Body: tc.body}
+			recorder := newRecorder(http.StatusOK)
+			recorder.replies = []string{telegramMessageEcho(t, msg)}
+			if echo := recorder.replies[0]; len(echo) <= maxErrorResponseBody {
+				t.Fatalf("expected the echoed message to exceed %d bytes, got %d", maxErrorResponseBody, len(echo))
+			}
+
+			if err := newFakeTelegram(recorder).Send(t.Context(), msg); err != nil {
+				t.Fatalf("expected the echoed message to validate, got %v", err)
+			}
+			if requests := recorder.recorded(); len(requests) != 1 {
+				t.Fatalf("expected a single request, got %d", len(requests))
+			}
+		})
+	}
+}
+
+func TestTelegramReportsAnUnreadableSuccessReply(t *testing.T) {
+	t.Parallel()
+
+	recorder := newRecorder(http.StatusOK)
+	recorder.replies = []string{strings.Repeat("x", maxSuccessResponseBody+1)}
+
+	err := newFakeTelegram(recorder).Send(t.Context(), Message{Title: "T", Body: "b"})
+	if err == nil || !strings.Contains(err.Error(), "exceeds") || errors.Is(err, errRetryable) {
+		t.Fatalf("expected an oversized success reply to fail without a retry, got %v", err)
+	}
+	if requests := recorder.recorded(); len(requests) != 1 {
+		t.Fatalf("expected a single request, got %d", len(requests))
+	}
+}
+
 func TestTelegramSurfacesRejectedMessage(t *testing.T) {
 	t.Parallel()
 

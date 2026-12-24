@@ -93,7 +93,7 @@ type Sender interface {
 }
 
 // Dispatcher routes messages across configured channels with optional escalation, fallback, and
-// non-blocking per-channel retries on partial delivery failures.
+// non-blocking per-channel retries of the transient failures of a partial delivery.
 type Dispatcher struct {
 	senders    map[string]Sender
 	now        func() time.Time
@@ -130,12 +130,18 @@ func (d *Dispatcher) Names() []string {
 	return slices.Clone(d.order)
 }
 
-// EnableRetries activates bounded per-channel background retry queues for partial failures.
+// EnableRetries activates per-channel background retries for the transient failures of a partial
+// delivery. A queued message is retried with backoff until the channel recovers, and dropped once
+// it is an hour old or the channel rejects it for good.
 func (d *Dispatcher) EnableRetries() {
 	if len(d.order) == 0 || d.retries != nil {
 		return
 	}
-	d.retries = newRetryPool(d.senders, d.order)
+	d.retries = newRetryPool(d.senders, d.order, d.currentTime)
+}
+
+func (d *Dispatcher) currentTime() time.Time {
+	return d.now()
 }
 
 // RunRetries processes queued per-channel retries until ctx is canceled and all workers exit.

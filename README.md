@@ -139,7 +139,7 @@ Routing:
 
 A category without a rule follows `default`; without a `routing` block every channel receives every alert. `healthcheck` and `reboot` do not support `escalate`. `fallback` and `escalate.channels` must not overlap with `channels` or with each other.
 
-Partial delivery failures are retried per channel with backoff from 5 seconds to 5 minutes. `audit`, `oom`, `storage`, and `reboot` alerts are retried until delivered; while the channels are down, `storage` keeps its first undelivered report and the latest 63.
+Partial delivery failures caused by transient errors are retried per channel with backoff from 5 seconds to 5 minutes for up to an hour; a message that a channel rejects outright is not retried. `audit`, `oom`, `storage`, and `reboot` alerts are retried until delivered; while the channels are down, `storage` keeps its first undelivered report and the latest 63.
 
 Create and fill in the file:
 

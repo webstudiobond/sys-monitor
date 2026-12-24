@@ -2,6 +2,7 @@ package notify
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"slices"
 	"sync"
@@ -111,16 +112,23 @@ func (d *Dispatcher) handlePartialFailure(msg Message, delivered []string, faile
 	if len(failed) == 0 {
 		return
 	}
+	transient := make([]ChannelError, 0, len(failed))
+	for _, item := range failed {
+		if errors.Is(item.Err, errRetryable) {
+			transient = append(transient, item)
+		}
+	}
 	slog.Warn("notification partially delivered",
 		"category", msg.Category,
 		"delivered", delivered,
 		"failed", channelErrorNames(failed),
+		"retry", channelErrorNames(transient),
 		"error", joinChannelErrors(failed),
 	)
 	if d.retries == nil {
 		return
 	}
-	for _, item := range failed {
+	for _, item := range transient {
 		d.retries.enqueue(item.Channel, msg)
 	}
 }
