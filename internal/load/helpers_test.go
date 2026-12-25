@@ -222,14 +222,23 @@ type fakeDirectory struct {
 	readErr  error
 	closeErr error
 	entries  []fs.DirEntry
+	pos      int
 }
 
 func (d *fakeDirectory) ReadDir(n int) ([]fs.DirEntry, error) {
-	entries := d.entries
-	if n > 0 && n < len(entries) {
-		entries = entries[:n]
+	if d.readErr != nil {
+		return nil, d.readErr
 	}
-	return entries, d.readErr
+	if d.pos >= len(d.entries) {
+		return nil, io.EOF
+	}
+	end := len(d.entries)
+	if n > 0 && d.pos+n < end {
+		end = d.pos + n
+	}
+	batch := d.entries[d.pos:end]
+	d.pos = end
+	return batch, nil
 }
 
 func (d *fakeDirectory) Close() error {

@@ -110,10 +110,12 @@ func (m *Monitor) Report(ctx context.Context) (message *notify.Message, err erro
 	if err != nil {
 		return nil, err
 	}
+	elapsed := time.Since(sampled)
 	memory, err := readMemory(proc)
 	if err != nil {
 		return nil, err
 	}
+	processes, self := m.readProcesses(proc, before, after, memory.totalKB)
 
 	paths := m.diskPaths
 	if len(paths) == 0 {
@@ -136,13 +138,12 @@ func (m *Monitor) Report(ctx context.Context) (message *notify.Message, err erro
 		slog.Warn("failed units are unavailable", "error", unitsErr)
 	}
 
-	processes, self := m.readProcesses(proc, before, after, memory.totalKB)
 	return renderReport(m.server, &snapshot{
 		processes: processes,
 		self:      self,
 		failed:    failed,
 		at:        time.Now(),
-		activity:  activityBetween(before, after, time.Since(sampled)),
+		activity:  activityBetween(before, after, elapsed),
 		disks:     disks,
 		load:      load,
 		memory:    memory,

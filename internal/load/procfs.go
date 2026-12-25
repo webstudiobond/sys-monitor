@@ -1,12 +1,21 @@
 package load
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
+)
+
+const (
+	maxProcFileBytes      = 128 * 1024
+	maxLargeProcFileBytes = 8 * 1024 * 1024
+	procDirBatchSize      = 1024
+	maxSampledPIDs        = 16384
 )
 
 type procfs struct {
@@ -21,7 +30,10 @@ func openProc(dir string) (*procfs, error) {
 	return &procfs{root: root}, nil
 }
 
-var closeRoot = (*os.Root).Close
+var (
+	closeRoot     = (*os.Root).Close
+	closeProcFile = (*os.File).Close
+)
 
 func (p *procfs) close() error {
 	if err := closeRoot(p.root); err != nil {
@@ -30,10 +42,31 @@ func (p *procfs) close() error {
 	return nil
 }
 
+func procFileLimit(path string) int64 {
+	switch path {
+	case "stat", "diskstats", "net/dev":
+		return maxLargeProcFileBytes
+	default:
+		return maxProcFileBytes
+	}
+}
+
 func (p *procfs) readFile(path string) ([]byte, error) {
-	data, err := p.root.ReadFile(path)
+	file, err := p.root.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	limit := procFileLimit(path)
+	data, readErr := io.ReadAll(io.LimitReader(file, limit+1))
+	closeErr := closeProcFile(file)
+	if readErr != nil {
+		return nil, fmt.Errorf("read %s: %w", path, readErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("read %s: close: %w", path, closeErr)
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("read %s: exceeds maximum size of %d bytes", path, limit)
 	}
 	return data, nil
 }
@@ -53,33 +86,49 @@ func defaultOpenRootDirectory(root *os.Root) (fs.ReadDirFile, error) {
 
 var openRootDirectory = defaultOpenRootDirectory
 
-func (p *procfs) pids() ([]int, error) {
-	dir, err := openRootDirectory(p.root)
-	if err != nil {
-		return nil, fmt.Errorf("list proc root: %w", err)
-	}
-	entries, readErr := dir.ReadDir(-1)
-	closeErr := dir.Close()
-	if readErr != nil {
-		return nil, fmt.Errorf("list proc root: read entries: %w", readErr)
-	}
-	if closeErr != nil {
-		return nil, fmt.Errorf("list proc root: close directory: %w", closeErr)
+func (p *procfs) pids() (pids []int, truncated bool, err error) {
+	dir, openErr := openRootDirectory(p.root)
+	if openErr != nil {
+		return nil, false, fmt.Errorf("list proc root: %w", openErr)
 	}
 
-	pids := make([]int, 0, len(entries))
-	for _, entry := range entries {
-		if pid, ok := processID(entry); ok {
+	var readErr error
+	for {
+		entries, batchErr := dir.ReadDir(procDirBatchSize)
+		for _, entry := range entries {
+			pid, ok := processID(entry)
+			if !ok {
+				continue
+			}
+			if len(pids) >= maxSampledPIDs {
+				truncated = true
+				break
+			}
 			pids = append(pids, pid)
 		}
+		if truncated || errors.Is(batchErr, io.EOF) {
+			break
+		}
+		if batchErr != nil {
+			readErr = batchErr
+			break
+		}
 	}
+	closeErr := dir.Close()
+	if readErr != nil {
+		return nil, false, fmt.Errorf("list proc root: read entries: %w", readErr)
+	}
+	if closeErr != nil {
+		return nil, false, fmt.Errorf("list proc root: close directory: %w", closeErr)
+	}
+
 	slices.Sort(pids)
-	return pids, nil
+	return pids, truncated, nil
 }
 
 func processID(entry fs.DirEntry) (int, bool) {
 	name := entry.Name()
-	if !entry.IsDir() || name == "" {
+	if !entry.IsDir() || name == "" || name[0] == '0' {
 		return 0, false
 	}
 	for _, char := range name {

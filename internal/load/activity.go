@@ -249,9 +249,9 @@ func activityBetween(before, after *counters, elapsed time.Duration) activity {
 	}
 	return activity{
 		procs:         after.procs,
-		cpuPct:        min(100, cpuPercentage(before.cpu, after.cpu)),
-		diskReadMBps:  float64(counterDelta(before.disk.sectorsRead, after.disk.sectorsRead)*diskSectorBytes) / 1024 / 1024 / seconds,
-		diskWriteMBps: float64(counterDelta(before.disk.sectorsWritten, after.disk.sectorsWritten)*diskSectorBytes) / 1024 / 1024 / seconds,
+		cpuPct:        max(0, min(100, cpuPercentage(before.cpu, after.cpu))),
+		diskReadMBps:  float64(counterDelta(before.disk.sectorsRead, after.disk.sectorsRead)) * diskSectorBytes / 1024 / 1024 / seconds,
+		diskWriteMBps: float64(counterDelta(before.disk.sectorsWritten, after.disk.sectorsWritten)) * diskSectorBytes / 1024 / 1024 / seconds,
 		netRxMbps:     float64(counterDelta(before.net.rxBytes, after.net.rxBytes)) * 8 / 1000 / 1000 / seconds,
 		netTxMbps:     float64(counterDelta(before.net.txBytes, after.net.txBytes)) * 8 / 1000 / 1000 / seconds,
 	}

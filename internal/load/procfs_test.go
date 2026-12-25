@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -26,9 +27,9 @@ func TestProcFSReadsFilesWithinRoot(t *testing.T) {
 		t.Fatal("expected a path outside the root to be rejected")
 	}
 
-	pids, err := proc.pids()
-	if err != nil {
-		t.Fatalf("list processes: %v", err)
+	pids, truncated, err := proc.pids()
+	if err != nil || truncated {
+		t.Fatalf("list processes: truncated=%v err=%v", truncated, err)
 	}
 	if want := []int{1, 421, 512, 640, 777}; !slices.Equal(pids, want) {
 		t.Fatalf("expected only process directories %v, got %v", want, pids)
@@ -40,7 +41,7 @@ func TestProcFSReadsFilesWithinRoot(t *testing.T) {
 	if _, err := proc.readFile("loadavg"); err == nil {
 		t.Fatal("expected a closed proc filesystem to refuse reads")
 	}
-	if _, err := proc.pids(); err == nil || !strings.Contains(err.Error(), "open the directory: ") {
+	if _, _, err := proc.pids(); err == nil || !strings.Contains(err.Error(), "open the directory: ") {
 		t.Fatalf("expected a closed proc filesystem to refuse listing with its cause, got %v", err)
 	}
 }
@@ -53,6 +54,69 @@ func TestOpenProcRejectsMissingDirectory(t *testing.T) {
 	}
 }
 
+func TestProcFSReadFileEnforcesLimits(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		path  string
+		limit int
+	}{
+		{name: "standard file", path: "pressure/io", limit: maxProcFileBytes},
+		{name: "cpu stat", path: "stat", limit: maxLargeProcFileBytes},
+		{name: "diskstats", path: "diskstats", limit: maxLargeProcFileBytes},
+		{name: "net dev", path: "net/dev", limit: maxLargeProcFileBytes},
+	}
+
+	for _, tc := range tests {
+		for _, over := range []bool{false, true} {
+			size := tc.limit
+			label := tc.name + " at limit"
+			if over {
+				size++
+				label = tc.name + " over limit"
+			}
+			t.Run(label, func(t *testing.T) {
+				t.Parallel()
+
+				dir := t.TempDir()
+				writeProc(t, dir, tc.path, strings.Repeat("a", size))
+				proc := openFixtureProc(t, dir)
+
+				data, err := proc.readFile(tc.path)
+				if over {
+					if err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+						t.Fatalf("expected oversized error, got len=%d err=%v", len(data), err)
+					}
+					return
+				}
+				if err != nil || len(data) != size {
+					t.Fatalf("expected %d bytes without error, got len=%d err=%v", size, len(data), err)
+				}
+			})
+		}
+	}
+}
+
+func TestProcFSReadFileReportsReadAndCloseErrors(t *testing.T) {
+	dir := procFixture(t)
+	proc := openFixtureProc(t, dir)
+
+	if _, err := proc.readFile("acpi"); err == nil || !strings.Contains(err.Error(), "read acpi: ") {
+		t.Fatalf("expected directory read failure, got %v", err)
+	}
+
+	previous := closeProcFile
+	t.Cleanup(func() { closeProcFile = previous })
+	closeProcFile = func(file *os.File) error {
+		return errors.Join(file.Close(), errors.New("simulated proc file close failure"))
+	}
+
+	if _, err := proc.readFile("loadavg"); err == nil || !strings.Contains(err.Error(), "read loadavg: close:") || !strings.Contains(err.Error(), "simulated proc file close failure") {
+		t.Fatalf("expected wrapped close error, got %v", err)
+	}
+}
+
 func TestProcFSListsOnlyNumericDirectories(t *testing.T) {
 	entries := []fs.DirEntry{
 		fakeEntry{name: "777", dir: true},
@@ -61,30 +125,50 @@ func TestProcFSListsOnlyNumericDirectories(t *testing.T) {
 		fakeEntry{name: "99999999999999999999", dir: true},
 		fakeEntry{name: "١٢٣", dir: true},
 		fakeEntry{name: "acpi", dir: true},
+		fakeEntry{name: "0", dir: true},
+		fakeEntry{name: "007", dir: true},
 		fakeEntry{name: "", dir: true},
 		fakeEntry{name: "1", dir: true},
 	}
 	useRootDirectoryStub(t, rootDirectoryStub{dir: &fakeDirectory{entries: entries}})
 	proc := openFixtureProc(t, t.TempDir())
 
-	pids, err := proc.pids()
-	if err != nil || !slices.Equal(pids, []int{1, 421, 777}) {
-		t.Fatalf("expected only numeric directories in ascending order, got %v, %v", pids, err)
+	pids, truncated, err := proc.pids()
+	if err != nil || truncated || !slices.Equal(pids, []int{1, 421, 777}) {
+		t.Fatalf("expected only numeric directories in ascending order, got %v, truncated=%v, %v", pids, truncated, err)
 	}
 }
 
-func TestProcFSReadsTheWholeRoot(t *testing.T) {
-	entries := []fs.DirEntry{
-		fakeEntry{name: "1", dir: true},
-		fakeEntry{name: "2", dir: true},
-		fakeEntry{name: "3", dir: true},
+func TestProcFSReadsTheWholeRootInBatches(t *testing.T) {
+	total := procDirBatchSize + 50
+	entries := make([]fs.DirEntry, 0, total)
+	want := make([]int, 0, total)
+	for index := range total {
+		pid := index + 1
+		entries = append(entries, fakeEntry{name: strconv.Itoa(pid), dir: true})
+		want = append(want, pid)
 	}
 	useRootDirectoryStub(t, rootDirectoryStub{dir: &fakeDirectory{entries: entries}})
 	proc := openFixtureProc(t, t.TempDir())
 
-	pids, err := proc.pids()
-	if err != nil || !slices.Equal(pids, []int{1, 2, 3}) {
-		t.Fatalf("expected every entry of the root, got %v, %v", pids, err)
+	pids, truncated, err := proc.pids()
+	if err != nil || truncated || !slices.Equal(pids, want) {
+		t.Fatalf("expected all %d entries across batches, got len=%d truncated=%v err=%v", total, len(pids), truncated, err)
+	}
+}
+
+func TestProcFSTruncatesAtSamplingLimit(t *testing.T) {
+	total := maxSampledPIDs + 5
+	entries := make([]fs.DirEntry, 0, total)
+	for index := range total {
+		entries = append(entries, fakeEntry{name: strconv.Itoa(index + 1), dir: true})
+	}
+	useRootDirectoryStub(t, rootDirectoryStub{dir: &fakeDirectory{entries: entries}})
+	proc := openFixtureProc(t, t.TempDir())
+
+	pids, truncated, err := proc.pids()
+	if err != nil || !truncated || len(pids) != maxSampledPIDs {
+		t.Fatalf("expected %d truncated pids, got len=%d truncated=%v err=%v", maxSampledPIDs, len(pids), truncated, err)
 	}
 }
 
@@ -105,9 +189,9 @@ func TestProcFSReportsUnlistableRoot(t *testing.T) {
 			useRootDirectoryStub(t, tc.stub)
 			proc := openFixtureProc(t, procFixture(t))
 
-			pids, err := proc.pids()
-			if pids != nil || err == nil || err.Error() != tc.wantErr || !errors.Is(err, cause) {
-				t.Fatalf("expected the failure to surface as %q, got %v, %v", tc.wantErr, pids, err)
+			pids, truncated, err := proc.pids()
+			if pids != nil || truncated || err == nil || err.Error() != tc.wantErr || !errors.Is(err, cause) {
+				t.Fatalf("expected the failure to surface as %q, got %v, truncated=%v, %v", tc.wantErr, pids, truncated, err)
 			}
 		})
 	}

@@ -25,8 +25,6 @@ const (
 )
 
 type processStat struct {
-	command    string
-	state      string
 	startTime  uint64
 	systemTime uint64
 	userTime   uint64
@@ -34,9 +32,10 @@ type processStat struct {
 }
 
 type processCandidate struct {
-	cpuTime  uint64
-	rssPages uint64
-	pid      int
+	cpuTime   uint64
+	rssPages  uint64
+	startTime uint64
+	pid       int
 }
 
 type process struct {
@@ -56,19 +55,26 @@ type processDetail struct {
 	uid        int
 }
 
+func readProcessStat(proc *procfs, pid int) (processStat, bool) {
+	data, ok := proc.readOptional(strconv.Itoa(pid) + "/stat")
+	if !ok {
+		return processStat{}, false
+	}
+	return parseProcessStat(data)
+}
+
 func readProcessTimes(proc *procfs) map[int]processStat {
-	pids, err := proc.pids()
+	pids, truncated, err := proc.pids()
 	if err != nil {
 		slog.Debug("process directories are unreadable", "error", err)
 		return nil
 	}
+	if truncated {
+		slog.Warn("process listing truncated at sampling limit", "limit", maxSampledPIDs)
+	}
 	stats := make(map[int]processStat, len(pids))
 	for _, pid := range pids {
-		data, ok := proc.readOptional(strconv.Itoa(pid) + "/stat")
-		if !ok {
-			continue
-		}
-		if stat, valid := parseProcessStat(data); valid {
+		if stat, valid := readProcessStat(proc, pid); valid {
 			stats[pid] = stat
 		}
 	}
@@ -86,13 +92,14 @@ func (m *Monitor) readProcesses(proc *procfs, before, after *counters, memTotalK
 		}
 		cpuTime := counterDelta(previous.userTime, current.userTime) + counterDelta(previous.systemTime, current.systemTime)
 		if m.selfPID > 0 && pid == m.selfPID {
-			self = buildSelfProcess(proc, pid, cpuTime, cpuTotal, cores, memTotalKB)
+			self = buildSelfProcess(proc, pid, current.startTime, cpuTime, cpuTotal, cores, memTotalKB)
 			continue
 		}
 		candidates = append(candidates, processCandidate{
-			cpuTime:  cpuTime,
-			rssPages: current.rssPages,
-			pid:      pid,
+			cpuTime:   cpuTime,
+			rssPages:  current.rssPages,
+			startTime: current.startTime,
+			pid:       pid,
 		})
 	}
 	slices.SortFunc(candidates, compareCandidates)
@@ -104,7 +111,7 @@ func (m *Monitor) readProcesses(proc *procfs, before, after *counters, memTotalK
 		if len(result) >= topProcessLimit {
 			break
 		}
-		detail, ok := readProcessDetail(proc, candidate.pid)
+		detail, ok := readProcessDetail(proc, candidate.pid, candidate.startTime)
 		if !ok {
 			continue
 		}
@@ -122,8 +129,8 @@ func (m *Monitor) readProcesses(proc *procfs, before, after *counters, memTotalK
 	return result, self
 }
 
-func buildSelfProcess(proc *procfs, pid int, cpuTime, cpuTotal uint64, cores int, memTotalKB uint64) *process {
-	detail, ok := readProcessDetail(proc, pid)
+func buildSelfProcess(proc *procfs, pid int, startTime, cpuTime, cpuTotal uint64, cores int, memTotalKB uint64) *process {
+	detail, ok := readProcessDetail(proc, pid, startTime)
 	if !ok {
 		return nil
 	}
@@ -152,7 +159,7 @@ func resolveUserName(uid int, cache map[int]string, lookup func(int) string) str
 	if name, ok := cache[uid]; ok {
 		return name
 	}
-	name := lookup(uid)
+	name := printable.Text(lookup(uid))
 	cache[uid] = name
 	return name
 }
@@ -178,7 +185,7 @@ func systemUserName(uid int) string {
 	return account.Username
 }
 
-func readProcessDetail(proc *procfs, pid int) (processDetail, bool) {
+func readProcessDetail(proc *procfs, pid int, startTime uint64) (processDetail, bool) {
 	pidText := strconv.Itoa(pid)
 	statusData, ok := proc.readOptional(pidText + "/status")
 	if !ok {
@@ -188,6 +195,10 @@ func readProcessDetail(proc *procfs, pid int) (processDetail, bool) {
 	detail.name = printable.Text(detail.name)
 	if cgroupData, found := proc.readOptional(pidText + "/cgroup"); found {
 		detail.unit = printable.Text(parseCgroupUnit(cgroupData))
+	}
+	stat, valid := readProcessStat(proc, pid)
+	if !valid || stat.startTime != startTime {
+		return processDetail{}, false
 	}
 	return detail, true
 }
@@ -221,8 +232,6 @@ func parseProcessStat(data []byte) (processStat, bool) {
 			current.rssPages = rssPages
 		}
 	}
-	current.command = text[commandStart+1 : commandEnd]
-	current.state = fields[0]
 	return current, true
 }
 

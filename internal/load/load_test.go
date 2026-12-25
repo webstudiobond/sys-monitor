@@ -299,3 +299,47 @@ func TestPauseSamplingWaitsForTheSamplingWindow(t *testing.T) {
 		t.Fatalf("expected at least %s to elapse, got %s", sampleWindow, elapsed)
 	}
 }
+
+func TestMonitorReportReadsProcessDetailsBeforeDiskUsage(t *testing.T) {
+	t.Parallel()
+
+	monitor, _, dir := testMonitor(t)
+	monitor.pause = func(context.Context) error {
+		writeSecondSample(t, dir)
+		return nil
+	}
+	monitor.diskUsage = func(path string) (diskUsage, error) {
+		writeProc(t, dir, "421/stat", processStatLine(421, "reused", "S", 1, 0, 99999))
+		return fakeDiskUsage(path)
+	}
+
+	message, err := monitor.Report(t.Context())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(message.Body, "php-fpm [php8.3-fpm.service] (pid 421)") {
+		t.Fatalf("expected pid 421 details to be read before diskUsage ran:\n%s", message.Body)
+	}
+}
+
+func TestMonitorReportIgnoresSlowDiskUsageInActivityWindow(t *testing.T) {
+	t.Parallel()
+
+	monitor, _, dir := testMonitor(t)
+	monitor.pause = func(context.Context) error {
+		writeSecondSample(t, dir)
+		return nil
+	}
+	monitor.diskUsage = func(path string) (diskUsage, error) {
+		time.Sleep(1200 * time.Millisecond)
+		return fakeDiskUsage(path)
+	}
+
+	message, err := monitor.Report(t.Context())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(message.Body, "Disk I/O: Read 0.50 MB/s, Write 0.25 MB/s\nNetwork: In 2.00 Mbps, Out 4.10 Mbps") {
+		t.Fatalf("expected rates to exclude slow diskUsage time:\n%s", message.Body)
+	}
+}

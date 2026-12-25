@@ -2,6 +2,7 @@ package load
 
 import (
 	"errors"
+	"io/fs"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,13 +21,13 @@ func TestParseProcessStat(t *testing.T) {
 		{
 			name:  "command with brackets and spaces",
 			raw:   "421 (a)b) (c) S 0 1 1 0 -1 4194560 10 0 1 0 100 200 0 0 20 0 4 0 90000 100000\n",
-			want:  processStat{command: "a)b) (c", state: "S", startTime: 90000, systemTime: 200, userTime: 100},
+			want:  processStat{startTime: 90000, systemTime: 200, userTime: 100},
 			valid: true,
 		},
 		{
 			name:  "with resident pages field",
 			raw:   "421 (worker) S 0 1 1 0 -1 4194560 10 0 1 0 100 200 0 0 20 0 4 0 90000 100000 4096\n",
-			want:  processStat{command: "worker", state: "S", startTime: 90000, systemTime: 200, userTime: 100, rssPages: 4096},
+			want:  processStat{startTime: 90000, systemTime: 200, userTime: 100, rssPages: 4096},
 			valid: true,
 		},
 		{name: "missing brackets", raw: "421 nginx S 0 1\n"},
@@ -183,7 +184,7 @@ func TestReadProcessTimes(t *testing.T) {
 	proc := openFixtureProc(t, procFixture(t))
 
 	stats := readProcessTimes(proc)
-	want := processStat{command: "php-fpm: pool www", state: "S", startTime: 90000, systemTime: 100, userTime: 100}
+	want := processStat{startTime: 90000, systemTime: 100, userTime: 100}
 	if len(stats) != 5 || stats[421] != want {
 		t.Fatalf("expected five processes with %+v among them, got %+v", want, stats)
 	}
@@ -197,8 +198,25 @@ func TestReadProcessTimesSkipsProcessesWithoutStat(t *testing.T) {
 	writeProc(t, dir, "512/status", workerStatus)
 
 	stats := readProcessTimes(openFixtureProc(t, dir))
-	if len(stats) != 1 || stats[421].command != "php-fpm: pool www" {
+	if len(stats) != 1 || stats[421].startTime != 90000 {
 		t.Fatalf("expected only processes with a readable stat file, got %+v", stats)
+	}
+}
+
+func TestReadProcessTimesLogsTruncationWarning(t *testing.T) {
+	total := maxSampledPIDs + 2
+	entries := make([]fs.DirEntry, 0, total)
+	for index := range total {
+		entries = append(entries, fakeEntry{name: strconv.Itoa(index + 1), dir: true})
+	}
+	useRootDirectoryStub(t, rootDirectoryStub{dir: &fakeDirectory{entries: entries}})
+	logs := useRecordedLog(t)
+	proc := openFixtureProc(t, t.TempDir())
+
+	readProcessTimes(proc)
+
+	if !strings.Contains(logs.String(), "process listing truncated at sampling limit") {
+		t.Fatalf("expected truncation warning in logs, got %q", logs.String())
 	}
 }
 
@@ -217,13 +235,16 @@ func TestReadProcessDetail(t *testing.T) {
 	proc := openFixtureProc(t, procFixture(t))
 
 	want := processDetail{name: "php-fpm", unit: "php8.3-fpm.service", residentKB: 200000, uid: workerUID}
-	if got, ok := readProcessDetail(proc, 421); !ok || got != want {
+	if got, ok := readProcessDetail(proc, 421, 90000); !ok || got != want {
 		t.Fatalf("expected %+v, got %+v, %v", want, got, ok)
 	}
-	if got, ok := readProcessDetail(proc, 777); !ok || got.name != "kworker/0:1" || got.unit != "" {
+	if got, ok := readProcessDetail(proc, 777, 5000); !ok || got.name != "kworker/0:1" || got.unit != "" {
 		t.Fatalf("expected kernel thread status without unit, got %+v, %v", got, ok)
 	}
-	if _, ok := readProcessDetail(proc, 404); ok {
+	if _, ok := readProcessDetail(proc, 421, 99999); ok {
+		t.Fatal("expected a recycled process with mismatched startTime to be rejected")
+	}
+	if _, ok := readProcessDetail(proc, 404, 1); ok {
 		t.Fatal("expected a vanished process to be reported as missing")
 	}
 }
@@ -233,12 +254,32 @@ func TestBuildSelfProcess(t *testing.T) {
 
 	proc := openFixtureProc(t, procFixture(t))
 
-	self := buildSelfProcess(proc, 421, 15, 300, 4, 16777216)
+	self := buildSelfProcess(proc, 421, 90000, 15, 300, 4, 16777216)
 	if self == nil || self.pid != 421 || self.residentKB != 200000 || fixed(self.cpuPct, 1) != "20.0" || fixed(self.memPct, 1) != "1.2" {
 		t.Fatalf("unexpected self diagnostics %+v", self)
 	}
-	if self := buildSelfProcess(proc, 404, 15, 300, 4, 16777216); self != nil {
+	if self := buildSelfProcess(proc, 421, 99999, 15, 300, 4, 16777216); self != nil {
+		t.Fatalf("expected no diagnostics for a recycled self pid, got %+v", self)
+	}
+	if self := buildSelfProcess(proc, 404, 1, 15, 300, 4, 16777216); self != nil {
 		t.Fatalf("expected no diagnostics for a process without status, got %+v", self)
+	}
+}
+
+func TestResolveUserNameEscapesControlCharacters(t *testing.T) {
+	t.Parallel()
+
+	cache := make(map[int]string)
+	calls := 0
+	lookup := func(int) string {
+		calls++
+		return "\x1b[31mroot\u202e"
+	}
+
+	got := resolveUserName(42, cache, lookup)
+	want := `\x1b[31mroot\u202e`
+	if got != want || resolveUserName(42, cache, lookup) != want || calls != 1 {
+		t.Fatalf("expected escaped cached username %q with 1 lookup, got %q (%d calls)", want, got, calls)
 	}
 }
 

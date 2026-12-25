@@ -1,6 +1,7 @@
 package load
 
 import (
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -303,6 +304,30 @@ func TestActivityBetweenResetsCounters(t *testing.T) {
 
 	if got := activityBetween(after, before, time.Second); got != (activity{procs: before.procs}) {
 		t.Fatalf("expected reset counters to yield zero rates, got %+v", got)
+	}
+}
+
+func TestActivityBetweenClampsNegativeCPUPercentage(t *testing.T) {
+	t.Parallel()
+
+	before := &counters{cpu: cpuTimes{total: 100, idle: 10}}
+	after := &counters{cpu: cpuTimes{total: 150, idle: 80}}
+
+	if got := activityBetween(before, after, time.Second); got.cpuPct != 0 {
+		t.Fatalf("expected negative cpu percentage to clamp to 0, got %v", got.cpuPct)
+	}
+}
+
+func TestActivityBetweenAvoidsDiskCounterOverflow(t *testing.T) {
+	t.Parallel()
+
+	before := &counters{}
+	after := &counters{disk: diskCounters{sectorsRead: math.MaxUint64, sectorsWritten: math.MaxUint64}}
+	want := float64(uint64(1) << 53)
+
+	got := activityBetween(before, after, time.Second)
+	if got.diskReadMBps != want || got.diskWriteMBps != want {
+		t.Fatalf("expected %v MB/s without uint64 overflow, got read=%v write=%v", want, got.diskReadMBps, got.diskWriteMBps)
 	}
 }
 
