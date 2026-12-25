@@ -1,15 +1,15 @@
 Package: sys-monitor
-Version: 0.5.0
+Version: 0.6.0
 Architecture: amd64
 Maintainer: underhax <https://github.com/underhax>
-Installed-Size: 7930
+Installed-Size: 7978
 Pre-Depends: passwd
 Depends: systemd, passwd
-Filename: pool/main/sys-monitor_0.5.0_amd64.deb
-Size: 3453524
-MD5sum: 73d81dfb84937e641ed49fadde88425f
-SHA1: bea9090e6e7d672edf87b7e4eef90ce26ccfb846
-SHA256: 69474972647d0117fef87a94d8bc7dc8058afb74d5661965af9b55d9f1d08056
+Filename: pool/main/sys-monitor_0.6.0_amd64.deb
+Size: 3473564
+MD5sum: 63ddd31ab163fac09eba6d15c9b7b2a8
+SHA1: 66c27231e6f2f66ffe7c3ba47b00258834adbd69
+SHA256: 4273c399dd5b275c404d3bc2eeb3c5db9d597e9bd03d85a9c068626059cdb146
 Section: admin
 Priority: optional
 Homepage: https://github.com/webstudiobond/sys-monitor
