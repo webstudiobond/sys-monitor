@@ -22,13 +22,17 @@ const (
 	// BacklogGrace is how long a stream that resumed from a saved position keeps collecting replayed
 	// records before it reports them as missed while the monitor was down.
 	BacklogGrace = 15 * time.Second
+	// BacklogLimit is how long a replay may keep collecting records at most once it delivered its
+	// first one, so that a journal which keeps producing old records cannot hold back live alerts.
+	BacklogLimit = time.Minute
 )
 
 const (
-	queueSize   = 16
-	bufferSize  = 64 * 1024
-	retryShifts = 6
-	maxDelay    = time.Minute
+	queueSize      = 16
+	bufferSize     = 64 * 1024
+	retryShifts    = 6
+	maxDelay       = time.Minute
+	maxCursorBytes = 1024
 )
 
 // Entry is one journal record with the position and the time the journal gave it.
@@ -39,18 +43,36 @@ type Entry struct {
 }
 
 // Args returns the journalctl arguments that follow the records matching matches from cursor, or
-// from the time since when no cursor was saved yet, or from the live tail when neither is known.
+// from the time since when no usable cursor was saved yet, or from the live tail when neither is
+// known. Only a plain token of a cursor is handed to journalctl, and matches are separated from the
+// options so that none of them can be taken for one.
 func Args(cursor string, since time.Time, matches ...string) []string {
 	args := []string{"--output=json", "--output-fields=MESSAGE", "--follow", "--no-pager"}
 	switch {
-	case cursor != "":
+	case plainCursor(cursor):
 		args = append(args, "--after-cursor="+cursor)
 	case !since.IsZero() && since.Unix() >= 0:
 		args = append(args, "--since=@"+strconv.FormatInt(since.Unix(), 10))
 	default:
 		args = append(args, "--lines=0")
 	}
+	if len(matches) == 0 {
+		return args
+	}
+	args = append(args, "--")
 	return append(args, matches...)
+}
+
+func plainCursor(cursor string) bool {
+	if cursor == "" || len(cursor) > maxCursorBytes {
+		return false
+	}
+	for index := range len(cursor) {
+		if cursor[index] < 0x21 || cursor[index] > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 
 // Stream is a followed journal delivered as parsed entries until journalctl ends or the stream is

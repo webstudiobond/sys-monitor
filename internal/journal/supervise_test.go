@@ -48,6 +48,14 @@ func TestBackoff(t *testing.T) {
 		{name: "doubling per attempt", base: 5 * time.Second, attempts: 3, maxShift: 3, limit: time.Hour, want: 20 * time.Second},
 		{name: "shift capped", base: time.Second, attempts: 9, maxShift: 2, limit: time.Hour, want: 4 * time.Second},
 		{name: "delay capped by limit", base: time.Hour, attempts: 1, maxShift: 6, limit: time.Minute, want: time.Minute},
+		{name: "limit reached between shifts", base: 20 * time.Second, attempts: 3, maxShift: 6, limit: time.Minute, want: time.Minute},
+		{name: "odd limit", base: 3, attempts: 2, maxShift: 3, limit: 5, want: 5},
+		{name: "base beyond the limit", base: time.Hour, attempts: 0, maxShift: 6, limit: time.Minute, want: time.Minute},
+		{name: "doubling that would overflow", base: 1 << 62, attempts: 3, maxShift: 6, limit: time.Minute, want: time.Minute},
+		{name: "shifts beyond the integer range", base: time.Nanosecond, attempts: 100, maxShift: 100, limit: time.Hour, want: time.Hour},
+		{name: "negative base", base: -time.Second, attempts: 3, maxShift: 3, limit: time.Hour},
+		{name: "zero limit", base: time.Second, attempts: 3, maxShift: 3},
+		{name: "negative limit", base: time.Second, attempts: 3, maxShift: 3, limit: -time.Second},
 	}
 
 	for _, tc := range tests {

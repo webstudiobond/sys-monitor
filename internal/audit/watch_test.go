@@ -207,7 +207,7 @@ func TestMonitorHandleSortsEntries(t *testing.T) {
 			tracker := newPipeline(serverName, "c0", time.Time{}, 0)
 			missed := &journal.Backlog{}
 			if tc.missed {
-				missed = journal.NewBacklog(time.Minute, true)
+				missed = journal.NewBacklog(time.Minute, true, time.Hour)
 			}
 			monitor.handle(tracker, missed, journal.Entry{Cursor: "c1", At: started.Add(-time.Minute), Message: tc.message}, started, nil)
 
@@ -227,7 +227,7 @@ func TestMonitorSettleReportsTheDowntimeOfTheReplay(t *testing.T) {
 	now := time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC)
 	monitor := unitMonitor(t, newFakeSender(0), now)
 	tracker := newPipeline(serverName, "c0", time.Time{}, 0)
-	missed := journal.NewBacklog(3*time.Hour, true)
+	missed := journal.NewBacklog(3*time.Hour, true, time.Hour)
 	tracker.observe("c1", now)
 	deferKeyLogin(tracker, "root", strangerAddress, now)
 
@@ -238,6 +238,23 @@ func TestMonitorSettleReportsTheDowntimeOfTheReplay(t *testing.T) {
 	}
 	if got := tracker.queue[0].message.Body; !containsAll(got, "Downtime: 3h0m0s", "Alert Time: 2026-03-04 05:06:07") {
 		t.Fatalf("expected the summary to quote the downtime and the monitor time, got %q", got)
+	}
+}
+
+func TestMonitorHandleEndsAReplayPastItsLimit(t *testing.T) {
+	t.Parallel()
+
+	started := time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC)
+	monitor := unitMonitor(t, newFakeSender(0), started)
+	tracker := newPipeline(serverName, "c0", time.Time{}, 0)
+	missed := journal.NewBacklog(time.Minute, true, 10*time.Millisecond)
+	missed.Extend(time.Hour)
+	time.Sleep(20 * time.Millisecond)
+
+	monitor.handle(tracker, missed, journal.Entry{Cursor: "c1", At: started.Add(-time.Minute), Message: keyLogin("root", strangerAddress, "laptop")}, started, nil)
+
+	if missed.Collecting() || len(tracker.queue) != 1 || tracker.queue[0].message == nil || tracker.queue[0].backlog != nil {
+		t.Fatalf("expected the login after the limit to be reported as live, got %+v, collecting %v", tracker.queue, missed.Collecting())
 	}
 }
 

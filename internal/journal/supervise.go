@@ -32,13 +32,17 @@ func RetryDelay(base time.Duration, failures int) time.Duration {
 }
 
 // Backoff returns base doubled for each attempt after the first, at most maxShift times, capped at
-// limit.
+// limit. A negative base or limit counts as zero.
 func Backoff(base time.Duration, attempts, maxShift int, limit time.Duration) time.Duration {
-	delay := base
+	ceiling := max(limit, 0)
+	delay := min(max(base, 0), ceiling)
 	for range min(max(attempts-1, 0), maxShift) {
+		if delay > ceiling/2 {
+			return ceiling
+		}
 		delay *= 2
 	}
-	return min(delay, limit)
+	return delay
 }
 
 // FallbackSince returns the time a stream should resume from once its cursor proved unusable: the

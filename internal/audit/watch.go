@@ -56,12 +56,8 @@ func (m *Monitor) watch(ctx context.Context, tracker *pipeline, missed *journal.
 func (m *Monitor) handle(tracker *pipeline, missed *journal.Backlog, current journal.Entry, started time.Time, progress func()) {
 	report(progress)
 	tracker.observe(current.Cursor, current.At)
-	if missed.Collecting() {
-		if current.At.After(started) {
-			m.settle(tracker, missed)
-		} else {
-			missed.Arm(m.grace)
-		}
+	if missed.Collecting() && (current.At.After(started) || !missed.Extend(m.grace)) {
+		m.settle(tracker, missed)
 	}
 
 	detected, ok := parseLogin(current.Message)

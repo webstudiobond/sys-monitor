@@ -64,13 +64,14 @@ type Monitor struct {
 	heartbeat       time.Duration
 	tick            time.Duration
 	grace           time.Duration
+	collectLimit    time.Duration
 	streamBase      time.Duration
 	oversizedWindow time.Duration
 	stopTimeout     time.Duration
 }
 
 // NewMonitor creates a monitor that hands the kernel journal to sinks and resumes from the cursor
-// stored at settings.StatePath.
+// stored at settings.StatePath, or from the last heartbeat of the state when it holds no cursor.
 func NewMonitor(runner cmdexec.Runner, notifier notify.Notifier, settings Settings, sinks ...Sink) *Monitor {
 	return &Monitor{
 		sender:          notifier,
@@ -83,6 +84,7 @@ func NewMonitor(runner cmdexec.Runner, notifier notify.Notifier, settings Settin
 		heartbeat:       heartbeatInterval,
 		tick:            progressInterval,
 		grace:           journal.BacklogGrace,
+		collectLimit:    journal.BacklogLimit,
 		streamBase:      journal.RetryBase,
 		oversizedWindow: oversizedAlertWindow,
 		stopTimeout:     stopTimeout,
@@ -96,10 +98,10 @@ func (m *Monitor) Run(ctx context.Context, progress func()) {
 	saved := m.saved()
 	started := m.clock()
 	m.downtime = elapsed(saved.SavedAt, started)
+	resumeSince := lastHeartbeat(saved.SavedAt)
 	current := position{seen: saved.KernelCursor, acked: saved.KernelCursor, persisted: saved.KernelCursor}
-	missed := journal.NewBacklog(m.downtime, saved.KernelCursor != "")
+	missed := journal.NewBacklog(m.downtime, saved.KernelCursor != "" || !resumeSince.IsZero(), m.collectLimit)
 
-	var resumeSince time.Time
 	var supervisor journal.Supervisor
 	var lastOversized time.Time
 	cursorCleared := false
@@ -128,9 +130,7 @@ func (m *Monitor) stop(ctx context.Context, current *position) {
 		return
 	}
 	current.acked = current.seen
-	if current.acked != "" && current.acked != current.persisted {
-		m.persist(current)
-	}
+	m.persist(current)
 }
 
 func (m *Monitor) saved() state.State {
@@ -146,10 +146,21 @@ func (m *Monitor) saved() state.State {
 }
 
 func elapsed(savedAt, started time.Time) time.Duration {
-	if savedAt.IsZero() {
+	if !usable(savedAt) {
 		return 0
 	}
 	return max(started.Sub(savedAt), 0)
+}
+
+func lastHeartbeat(savedAt time.Time) time.Time {
+	if !usable(savedAt) {
+		return time.Time{}
+	}
+	return savedAt
+}
+
+func usable(at time.Time) bool {
+	return !at.IsZero() && at.Unix() >= 0
 }
 
 func (m *Monitor) recover(current *position, started, resumeSince time.Time, alert, cursorCleared bool) (time.Time, bool) {
@@ -159,7 +170,7 @@ func (m *Monitor) recover(current *position, started, resumeSince time.Time, ale
 		current.reset()
 		return nextSince, true
 	}
-	if current.seen == "" && resumeSince.IsZero() && started.Unix() >= 0 {
+	if current.seen == "" && resumeSince.IsZero() && usable(started) {
 		return started, cursorCleared
 	}
 	return resumeSince, cursorCleared
@@ -174,7 +185,7 @@ type position struct {
 
 func (p *position) observe(cursor string, at time.Time) {
 	p.seen = cursor
-	if !at.IsZero() && at.Unix() >= 0 {
+	if usable(at) {
 		p.seenAt = at
 	}
 }

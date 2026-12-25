@@ -48,6 +48,7 @@ type Monitor struct {
 	heartbeat       time.Duration
 	tick            time.Duration
 	grace           time.Duration
+	collectLimit    time.Duration
 	retryBase       time.Duration
 	streamBase      time.Duration
 	repeat          time.Duration
@@ -67,6 +68,7 @@ func NewMonitor(runner cmdexec.Runner, notifier notify.Notifier, settings Settin
 		heartbeat:       heartbeatInterval,
 		tick:            progressInterval,
 		grace:           journal.BacklogGrace,
+		collectLimit:    journal.BacklogLimit,
 		retryBase:       sendRetryBase,
 		streamBase:      journal.RetryBase,
 		repeat:          settings.RepeatWindow,
@@ -81,7 +83,7 @@ func (m *Monitor) Run(ctx context.Context, progress func()) {
 	started := m.clock()
 	since := resumeSince(&saved)
 	tracker := newPipeline(m.server, saved.Cursor, since, m.repeat)
-	missed := journal.NewBacklog(downtime(saved.SavedAt, started), saved.Cursor != "" || !since.IsZero())
+	missed := journal.NewBacklog(downtime(saved.SavedAt, started), saved.Cursor != "" || !since.IsZero(), m.collectLimit)
 	var supervisor journal.Supervisor
 	var lastOversized time.Time
 	cursorCleared := false

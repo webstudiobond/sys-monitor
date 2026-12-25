@@ -26,9 +26,9 @@ func TestNewMonitorReadsItsSettings(t *testing.T) {
 
 	path := filepath.Join(t.TempDir(), "state.json")
 	monitor := NewMonitor(nil, nil, Settings{StatePath: path})
-	if monitor.path != path || monitor.grace != journal.BacklogGrace || monitor.retryBase != sendRetryBase ||
-		monitor.streamBase != journal.RetryBase || monitor.heartbeat != heartbeatInterval || monitor.tick != progressInterval ||
-		monitor.oversizedWindow != oversizedAlertWindow {
+	if monitor.path != path || monitor.grace != journal.BacklogGrace || monitor.collectLimit != journal.BacklogLimit ||
+		monitor.retryBase != sendRetryBase || monitor.streamBase != journal.RetryBase || monitor.heartbeat != heartbeatInterval ||
+		monitor.tick != progressInterval || monitor.oversizedWindow != oversizedAlertWindow {
 		t.Fatalf("unexpected monitor defaults: %+v", monitor)
 	}
 	if bare := NewMonitor(nil, nil, Settings{}); bare.path != "" {
@@ -932,6 +932,31 @@ func TestRunReportsAMissedLoginOnItsOwnWithoutSavedTime(t *testing.T) {
 		t.Fatalf("expected the missed login to be reported on its own, got %q:\n%s", message.Title, message.Body)
 	}
 	h.expectSilence(t)
+}
+
+func TestRunEndsAReplayThatNeverRunsDry(t *testing.T) {
+	t.Parallel()
+
+	missedAt := time.Now().Add(-time.Minute).Truncate(time.Microsecond)
+	noise := "Failed password for root from 203.0.113.9 port 40000 ssh2"
+	lines := make([]string, 0, 200)
+	for index := range 10 {
+		lines = append(lines, journalLine(t, cursorAt(index+2), missedAt, noise))
+	}
+	lines = append(lines, journalLine(t, cursorAt(12), missedAt, keyLogin("root", strangerAddress, "laptop")))
+	for index := 12; index < 200; index++ {
+		lines = append(lines, journalLine(t, cursorAt(index+2), missedAt, noise))
+	}
+	h := newHarness(t, Settings{ServerName: serverName}, newFakeSender(0))
+	h.monitor.grace = 5 * time.Second
+	h.monitor.collectLimit = 300 * time.Millisecond
+	h.seed(t, cursorAt(1), 2*time.Minute)
+	h.start(t, journalEpisode{lines: lines, lineDelay: 50 * time.Millisecond})
+
+	if message := h.await(t); !strings.Contains(message.Body, "User: root") {
+		t.Fatalf("expected the login to be reported once the replay limit passed, got %q", message.Body)
+	}
+	h.assertInvocation(t, 0, afterCursorFlag+cursorAt(1))
 }
 
 func TestRunKeepsTheDeliveryBackoffAcrossStreamRestarts(t *testing.T) {

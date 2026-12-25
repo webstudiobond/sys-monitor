@@ -91,7 +91,7 @@ func TestWatchReplaysOlderRecordsAsMissedAndSettlesAfterTheGrace(t *testing.T) {
 	if !records[0].Missed || !records[1].Missed {
 		t.Fatalf("expected replayed records to be marked as missed, got %+v", records)
 	}
-	settles := h.sink.awaitSettles(t, 1)
+	settles := h.sink.awaitSettle(t)
 	if len(settles) != 1 || settles[0] < 2*time.Minute-10*time.Second || settles[0] > 2*time.Minute+10*time.Second {
 		t.Fatalf("expected one settle with the downtime, got %+v", settles)
 	}
@@ -109,7 +109,7 @@ func TestWatchSettlesWhenALiveRecordArrivesDuringTheReplay(t *testing.T) {
 	old := time.Now().Add(-time.Hour)
 	h.start(t, episode{lines: []string{kernelLine(t, cursorAt(1), old, "old"), liveLine(t, 2, "live")}})
 	records := h.sink.awaitRecords(t, 2)
-	h.sink.awaitSettles(t, 1)
+	h.sink.awaitSettle(t)
 
 	if !records[0].Missed || records[1].Missed {
 		t.Fatalf("expected only the replayed record to be missed, got %+v", records)
@@ -210,5 +210,41 @@ func TestConfirmWaitsForEverySink(t *testing.T) {
 	held.mu.Unlock()
 	if monitor.confirm(current, true) || current.acked != "c2" {
 		t.Fatalf("expected the position to be acknowledged once no sink is pending, got %+v", current)
+	}
+}
+
+func TestPersistSavesNeitherAnEmptyNorAnUnchangedCursor(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		acked     string
+		persisted string
+		want      string
+		rewritten bool
+	}{
+		{name: "cleared cursor leaves the saved one", persisted: savedCursor, want: savedCursor},
+		{name: "unchanged cursor is not saved twice", acked: savedCursor, persisted: savedCursor, want: savedCursor},
+		{name: "new cursor", acked: cursorAt(9), persisted: savedCursor, want: cursorAt(9), rewritten: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t, newFakeSender(0))
+			h.seed(t, savedCursor, time.Now().Add(-time.Minute))
+			before := stateInode(t, h.path)
+			current := &position{acked: tc.acked, persisted: tc.persisted}
+
+			h.monitor.persist(current)
+
+			if got := h.loadState(t).KernelCursor; got != tc.want || current.persisted != tc.want {
+				t.Fatalf("expected the cursor %q on disk and in memory, got %q and %q", tc.want, got, current.persisted)
+			}
+			if rewritten := !os.SameFile(before, stateInode(t, h.path)); rewritten != tc.rewritten {
+				t.Fatalf("expected the state to be rewritten %v, got %v", tc.rewritten, rewritten)
+			}
+		})
 	}
 }

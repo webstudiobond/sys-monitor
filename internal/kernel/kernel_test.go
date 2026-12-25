@@ -18,7 +18,8 @@ func TestNewMonitorUsesSettingsAndIntervals(t *testing.T) {
 		t.Fatalf("unexpected monitor settings: %+v", monitor)
 	}
 	if monitor.heartbeat != heartbeatInterval || monitor.tick != progressInterval || monitor.grace != journal.BacklogGrace ||
-		monitor.streamBase != journal.RetryBase || monitor.oversizedWindow != oversizedAlertWindow || monitor.stopTimeout != stopTimeout {
+		monitor.collectLimit != journal.BacklogLimit || monitor.streamBase != journal.RetryBase ||
+		monitor.oversizedWindow != oversizedAlertWindow || monitor.stopTimeout != stopTimeout {
 		t.Fatalf("unexpected monitor intervals: %+v", monitor)
 	}
 }
@@ -33,6 +34,7 @@ func TestElapsed(t *testing.T) {
 		want    time.Duration
 	}{
 		{name: "no heartbeat yet", want: 0},
+		{name: "heartbeat before the epoch", savedAt: time.Unix(-1, 0), want: 0},
 		{name: "daemon was down for two minutes", savedAt: started.Add(-2 * time.Minute), want: 2 * time.Minute},
 		{name: "heartbeat from the future", savedAt: started.Add(time.Minute), want: 0},
 	}
@@ -43,6 +45,31 @@ func TestElapsed(t *testing.T) {
 
 			if got := elapsed(tc.savedAt, started); got != tc.want {
 				t.Fatalf("expected %s, got %s", tc.want, got)
+			}
+		})
+	}
+}
+
+func TestLastHeartbeat(t *testing.T) {
+	t.Parallel()
+
+	beat := time.Date(2026, time.December, 19, 12, 0, 0, 0, time.UTC)
+	tests := []struct {
+		savedAt time.Time
+		want    time.Time
+		name    string
+	}{
+		{name: "no heartbeat yet"},
+		{name: "heartbeat before the epoch", savedAt: time.Unix(-1, 0)},
+		{name: "heartbeat", savedAt: beat, want: beat},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := lastHeartbeat(tc.savedAt); !got.Equal(tc.want) {
+				t.Fatalf("expected %v as the point to resume from, got %v", tc.want, got)
 			}
 		})
 	}
@@ -134,6 +161,55 @@ func TestRunResumesFromItsOwnStartWhenTheFirstSessionEnds(t *testing.T) {
 	h.assertInvocation(t, 0, linesFlag)
 	h.assertInvocation(t, 1, sinceFlag(started()))
 	h.awaitCursor(t, cursorAt(3))
+}
+
+func TestRunReplaysTheHeartbeatWhenNoKernelCursorWasSaved(t *testing.T) {
+	t.Parallel()
+
+	savedAt := time.Now().Add(-2 * time.Minute)
+	h := newHarness(t, newFakeSender(0))
+	h.seed(t, "", savedAt)
+	h.start(t, episode{lines: []string{
+		kernelLine(t, cursorAt(1), savedAt.Add(time.Minute), "missed while down"),
+		liveLine(t, 2, "live"),
+	}})
+	records := h.sink.awaitRecords(t, 2)
+	settles := h.sink.awaitSettle(t)
+
+	h.assertInvocation(t, 0, sinceFlag(savedAt), kernelMatch)
+	if invocations := h.journal.invocations()[0]; strings.Contains(invocations, linesFlag) || strings.Contains(invocations, afterCursor) {
+		t.Fatalf("expected the heartbeat to decide where the journal is read from, got %q", invocations)
+	}
+	if !records[0].Missed || records[1].Missed {
+		t.Fatalf("expected the heartbeat interval to be replayed as missed before the live record, got %+v", records)
+	}
+	if len(settles) != 1 || settles[0] < 2*time.Minute-10*time.Second || settles[0] > 2*time.Minute+10*time.Second {
+		t.Fatalf("expected one settle with the downtime, got %+v", settles)
+	}
+	h.awaitCursor(t, cursorAt(2))
+}
+
+func TestRunEndsAReplayThatNeverRunsDry(t *testing.T) {
+	t.Parallel()
+
+	missedAt := time.Now().Add(-time.Minute)
+	lines := make([]string, 0, 60)
+	for index := range 60 {
+		lines = append(lines, kernelLine(t, cursorAt(index+2), missedAt, "old"))
+	}
+	h := newHarness(t, newFakeSender(0))
+	h.monitor.grace = 5 * time.Second
+	h.monitor.collectLimit = 300 * time.Millisecond
+	h.seed(t, savedCursor, time.Now().Add(-2*time.Minute))
+	h.start(t, episode{lines: lines, lineDelay: 50 * time.Millisecond})
+
+	records := h.sink.awaitRecords(t, 20)
+	if !records[0].Missed || records[len(records)-1].Missed {
+		t.Fatalf("expected the replay to end at its limit and the remaining records to be live, got %+v", records)
+	}
+	if got := h.sink.settleCount(); got != 1 {
+		t.Fatalf("expected a single settle once the limit passed, got %d", got)
+	}
 }
 
 func TestRunStartsFromTheLiveTailWhenStateIsUnreadable(t *testing.T) {

@@ -47,9 +47,7 @@ func (m *Monitor) watch(ctx context.Context, current *position, missed *journal.
 			awaiting = m.confirm(current, awaiting)
 			if now.Sub(lastSaved) >= m.heartbeat {
 				lastSaved = now
-				if current.acked != current.persisted {
-					m.persist(current)
-				}
+				m.persist(current)
 			}
 		case <-missed.Deadline():
 			m.settle(ctx, missed)
@@ -64,11 +62,10 @@ func (m *Monitor) handle(ctx context.Context, entry journal.Entry, current *posi
 	current.observe(entry.Cursor, entry.At)
 	record := Record{Cursor: entry.Cursor, At: entry.At, Message: entry.Message}
 	if missed.Collecting() {
-		if entry.At.After(started) {
+		if entry.At.After(started) || !missed.Extend(m.grace) {
 			m.settle(ctx, missed)
 		} else {
 			record.Missed = true
-			missed.Arm(m.grace)
 		}
 	}
 	for _, sink := range m.sinks {
@@ -118,6 +115,9 @@ func (m *Monitor) pending() bool {
 }
 
 func (m *Monitor) persist(current *position) {
+	if current.acked == "" || current.acked == current.persisted {
+		return
+	}
 	if m.path == "" {
 		current.persisted = current.acked
 		return

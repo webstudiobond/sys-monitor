@@ -5,20 +5,28 @@ import (
 	"time"
 
 	"github.com/webstudiobond/sys-monitor/internal/notify"
+	"github.com/webstudiobond/sys-monitor/internal/printable"
 )
 
-const monitorLabel = "Kernel"
+const (
+	monitorLabel  = "Kernel"
+	maxCauseBytes = 512
+)
 
 func alertTitle(server string) string {
 	return "⚠ " + monitorLabel + " Monitor: " + server
 }
 
 func streamMessage(server string, failures int, cause error, alertAt time.Time) notify.Message {
+	reason := "<nil>"
+	if cause != nil {
+		reason = printable.Clip(cause.Error(), maxCauseBytes)
+	}
 	return notify.Message{
 		Category: notify.CategoryHealthcheck,
 		Title:    alertTitle(server),
-		Body: fmt.Sprintf("Alert Time: %s\n\nThe kernel journal stream failed %d times in a row and keeps retrying with a growing delay.\nLast error: %v\nKernel events are not reported until the stream recovers.",
-			alertAt.Format(time.DateTime), failures, cause),
+		Body: fmt.Sprintf("Alert Time: %s\n\nThe kernel journal stream failed %d times in a row and keeps retrying with a growing delay.\nLast error: %s\nKernel events are not reported until the stream recovers.",
+			alertAt.Format(time.DateTime), failures, reason),
 	}
 }
 

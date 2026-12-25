@@ -127,7 +127,7 @@ func (s *scriptedSink) awaitRecords(t *testing.T, want int) []Record {
 	return append([]Record(nil), s.records...)
 }
 
-func (s *scriptedSink) awaitSettles(t *testing.T, want int) []time.Duration {
+func (s *scriptedSink) awaitSettle(t *testing.T) []time.Duration {
 	t.Helper()
 
 	deadline := time.Now().Add(5 * time.Second)
@@ -135,15 +135,15 @@ func (s *scriptedSink) awaitSettles(t *testing.T, want int) []time.Duration {
 		s.mu.Lock()
 		got := len(s.settles)
 		s.mu.Unlock()
-		if got >= want {
+		if got > 0 {
 			break
 		}
 		time.Sleep(time.Millisecond)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.settles) < want {
-		t.Fatalf("timed out waiting for %d settles, got %+v", want, s.settles)
+	if len(s.settles) == 0 {
+		t.Fatalf("timed out waiting for a settle, got %+v", s.settles)
 	}
 	return append([]time.Duration(nil), s.settles...)
 }
