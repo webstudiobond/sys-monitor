@@ -391,6 +391,18 @@ func (s *recordingSender) expectSilence(t *testing.T) {
 	}
 }
 
+type contextSender struct {
+	onSend func(context.Context, notify.Message) error
+}
+
+func (*contextSender) Name() string {
+	return "context"
+}
+
+func (s *contextSender) Send(ctx context.Context, message notify.Message) error {
+	return s.onSend(ctx, message)
+}
+
 type notifyRecorder struct {
 	err    error
 	seen   chan string

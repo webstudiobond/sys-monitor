@@ -39,8 +39,15 @@ func (s *Sink) deliver(ctx context.Context, now time.Time) {
 	if len(s.queue) == 0 || now.Before(s.retryAt) {
 		return
 	}
+	sent := false
 	for len(s.queue) > 0 {
+		if ctx.Err() != nil {
+			return
+		}
 		if err := s.notifier.Send(ctx, s.queue[0]); err != nil {
+			if sent && ctx.Err() != nil {
+				return
+			}
 			s.attempts++
 			s.retryAt = now.Add(journal.Backoff(s.retryBase, s.attempts, maxSendShift, maxSendDelay))
 			s.logger.Error("storage error report cannot be delivered, retrying", "error", err, "attempt", s.attempts)
@@ -50,5 +57,6 @@ func (s *Sink) deliver(ctx context.Context, now time.Time) {
 		s.retryAt = time.Time{}
 		s.queue[0] = notify.Message{}
 		s.queue = s.queue[1:]
+		sent = true
 	}
 }

@@ -1,6 +1,7 @@
 package audit
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -9,10 +10,11 @@ import (
 
 	"github.com/webstudiobond/sys-monitor/internal/config"
 	"github.com/webstudiobond/sys-monitor/internal/journal"
+	"github.com/webstudiobond/sys-monitor/internal/notify"
 	"github.com/webstudiobond/sys-monitor/internal/state"
 )
 
-func unitMonitor(t *testing.T, sender *fakeSender, now time.Time) *Monitor {
+func unitMonitor(t *testing.T, sender notify.Notifier, now time.Time) *Monitor {
 	t.Helper()
 
 	monitor := NewMonitor(nil, sender, Settings{ServerName: serverName, StatePath: filepath.Join(t.TempDir(), "state.json")})
@@ -74,6 +76,108 @@ func TestMonitorDispatchHonoursTheDeliveryBackoff(t *testing.T) {
 	}
 	if got := sender.calls.Load(); got != 2 || !tracker.retryAt.IsZero() || len(sentMessages(sender)) != 1 {
 		t.Fatalf("expected one delivered retry, got %d attempts and %+v", got, tracker)
+	}
+}
+
+func TestMonitorDispatchYieldsOnceASliceIsSpent(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	sender := &contextSender{}
+	sender.onSend = func(turn context.Context, _ notify.Message) error {
+		if sender.calls.Load() == 2 {
+			cancel()
+			return turn.Err()
+		}
+		return nil
+	}
+	monitor := unitMonitor(t, sender, now)
+	tracker := newPipeline(serverName, "c0", time.Time{}, 0)
+	tracker.observe("c1", now)
+	takeKeyLogin(tracker, "alice", strangerAddress, now, now)
+	tracker.observe("c2", now)
+	takeKeyLogin(tracker, "bob", officeAddress, now, now)
+
+	retry := monitor.dispatch(ctx, tracker)
+	select {
+	case <-retry:
+	default:
+		t.Fatal("expected the rest of the queue to be scheduled at once")
+	}
+	if tracker.attempts != 0 || !tracker.retryAt.IsZero() || tracker.acked != "c1" || len(tracker.queue) != 1 {
+		t.Fatalf("expected a spent slice to cost no retry, got %+v", tracker)
+	}
+	saved, err := state.Load(monitor.path)
+	if err != nil || saved.Cursor != "c1" {
+		t.Fatalf("expected the delivered position to be saved between slices, got %+v, %v", saved, err)
+	}
+
+	if retry := monitor.dispatch(t.Context(), tracker); retry != nil {
+		t.Fatal("expected a fresh slice to drain the queue")
+	}
+	if got := sender.calls.Load(); got != 3 || tracker.acked != "c2" || tracker.queue != nil {
+		t.Fatalf("expected the fresh slice to deliver the rest, got %d sends and %+v", got, tracker)
+	}
+}
+
+func TestMonitorBoundsEverySendWithASlice(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC)
+	tests := []struct {
+		send func(context.Context, *Monitor)
+		name string
+	}{
+		{name: "queued logins", send: func(ctx context.Context, m *Monitor) {
+			tracker := newPipeline(serverName, "c0", time.Time{}, 0)
+			tracker.observe("c1", now)
+			takeKeyLogin(tracker, "alice", strangerAddress, now, now)
+			m.dispatch(ctx, tracker)
+		}},
+		{name: "oversized alert", send: func(ctx context.Context, m *Monitor) {
+			var last time.Time
+			m.handleOversized(ctx, &last, journal.LineLimit+1)
+		}},
+		{name: "stream alert", send: func(ctx context.Context, m *Monitor) {
+			m.selfAlert(ctx, 5, nil)
+		}},
+	}
+	modes := []struct {
+		name  string
+		slice time.Duration
+	}{
+		{name: "with a slice", slice: notify.SendSlice},
+		{name: "without a slice"},
+	}
+
+	for _, tc := range tests {
+		for _, mode := range modes {
+			t.Run(tc.name+" "+mode.name, func(t *testing.T) {
+				t.Parallel()
+
+				var left []time.Duration
+				var bounded []bool
+				sender := &contextSender{onSend: func(ctx context.Context, _ notify.Message) error {
+					remaining, ok := deadlineIn(ctx)
+					left = append(left, remaining)
+					bounded = append(bounded, ok)
+					return nil
+				}}
+				monitor := unitMonitor(t, sender, now)
+				monitor.sendSlice = mode.slice
+
+				tc.send(t.Context(), monitor)
+
+				if len(left) != 1 || bounded[0] != (mode.slice > 0) {
+					t.Fatalf("expected one send bounded=%t, got remaining %v with deadlines %v", mode.slice > 0, left, bounded)
+				}
+				if bounded[0] && (left[0] > notify.SendSlice || left[0] < notify.SendSlice-time.Second) {
+					t.Fatalf("expected the send to be bounded by %v, got %v left", notify.SendSlice, left[0])
+				}
+			})
+		}
 	}
 }
 

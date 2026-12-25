@@ -6,7 +6,71 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/webstudiobond/sys-monitor/internal/notify"
 )
+
+func TestDeliverTellsASpentSliceFromAFailure(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		cutAt    int
+		sent     int
+		attempts int
+	}{
+		{name: "slice spent after a delivery", cutAt: 2, sent: 1},
+		{name: "slice spent on the first delivery", cutAt: 1, attempts: 1},
+		{name: "slice already spent"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			r := newRig(t)
+			r.sink.queue = []notify.Message{{Title: "first"}, {Title: "second"}}
+			ctx, cancel := context.WithCancel(t.Context())
+			t.Cleanup(cancel)
+			var sent []notify.Message
+			calls := 0
+			sender := &contextSender{onSend: func(turn context.Context, message notify.Message) error {
+				calls++
+				if calls == tc.cutAt {
+					cancel()
+					return turn.Err()
+				}
+				sent = append(sent, message)
+				return nil
+			}}
+			r.sink.notifier = sender
+			if tc.cutAt == 0 {
+				cancel()
+			}
+
+			r.sink.deliver(ctx, r.now())
+
+			if len(sent) != tc.sent || len(r.sink.queue) != 2-tc.sent {
+				t.Fatalf("expected %d reports delivered and the rest kept, got %+v and %+v", tc.sent, sent, r.sink.queue)
+			}
+			wantRetry := time.Time{}
+			if tc.attempts > 0 {
+				wantRetry = r.now().Add(time.Second)
+			}
+			if r.sink.attempts != tc.attempts || !r.sink.retryAt.Equal(wantRetry) || !r.sink.Pending() {
+				t.Fatalf("expected %d attempts and the rest still owed, got %d attempts and a retry at %v",
+					tc.attempts, r.sink.attempts, r.sink.retryAt)
+			}
+
+			r.advance(time.Second)
+			r.tick(t.Context())
+
+			if len(sent) != 2 || r.sink.Pending() {
+				t.Fatalf("expected the next tick to deliver the rest without a penalty, got %+v", sent)
+			}
+		})
+	}
+}
 
 func TestTickRetriesAnUndeliveredReportWithBackoff(t *testing.T) {
 	t.Parallel()

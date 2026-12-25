@@ -71,6 +71,26 @@ func (s *fakeSender) fail() {
 	s.failures++
 }
 
+type contextSender struct {
+	onSend func(context.Context, notify.Message) error
+}
+
+func (s *contextSender) Send(ctx context.Context, message notify.Message) error {
+	return s.onSend(ctx, message)
+}
+
+func replayMissedKills(t *testing.T, sink *Sink) {
+	t.Helper()
+
+	for _, record := range memcgEvent(alertBase.Add(-time.Hour)) {
+		record.Missed = true
+		sink.Observe(t.Context(), record)
+	}
+	second := killRecord("k5", alertBase.Add(-30*time.Minute), "cache-node", 502)
+	second.Missed = true
+	sink.Observe(t.Context(), second)
+}
+
 type rig struct {
 	sink   *Sink
 	sender *fakeSender

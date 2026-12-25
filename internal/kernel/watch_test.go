@@ -1,6 +1,7 @@
 package kernel
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
@@ -193,6 +194,123 @@ func TestWatchStopsWithContext(t *testing.T) {
 	h.sink.awaitRecords(t, 1)
 
 	h.stop(t)
+}
+
+func TestWatchKeepsReportingProgressWhileASinkStalls(t *testing.T) {
+	t.Parallel()
+
+	stalled := &contextSink{onCall: func(ctx context.Context, _ string) {
+		<-ctx.Done()
+	}}
+	h := newHarness(t, newFakeSender(0), stalled)
+	h.monitor.sendSlice = 20 * time.Millisecond
+	h.start(t, episode{lines: []string{liveLine(t, 3, "stalled")}})
+
+	awaitProgress(t, &h.progress, 8)
+}
+
+func TestMonitorBoundsEverySendWithASlice(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC)
+	tests := []struct {
+		call func(context.Context, *Monitor)
+		name string
+	}{
+		{name: "observed record", call: func(ctx context.Context, m *Monitor) {
+			m.handle(ctx, journal.Entry{Cursor: "k=quiet;i=1", At: now, Message: "quiet"}, &position{}, &journal.Backlog{}, now, nil)
+		}},
+		{name: "sink tick", call: func(ctx context.Context, m *Monitor) {
+			m.tickSinks(ctx, now)
+		}},
+		{name: "replay settle", call: func(ctx context.Context, m *Monitor) {
+			m.settle(ctx, &journal.Backlog{})
+		}},
+		{name: "oversized alert", call: func(ctx context.Context, m *Monitor) {
+			var last time.Time
+			m.handleOversized(ctx, &last, journal.LineLimit+1)
+		}},
+		{name: "stream alert", call: func(ctx context.Context, m *Monitor) {
+			m.selfAlert(ctx, 5, nil)
+		}},
+	}
+	modes := []struct {
+		name  string
+		slice time.Duration
+	}{
+		{name: "with a slice", slice: notify.SendSlice},
+		{name: "without a slice"},
+	}
+
+	for _, tc := range tests {
+		for _, mode := range modes {
+			t.Run(tc.name+" "+mode.name, func(t *testing.T) {
+				t.Parallel()
+
+				var left []time.Duration
+				var bounded []bool
+				record := func(ctx context.Context) {
+					remaining, ok := deadlineIn(ctx)
+					left = append(left, remaining)
+					bounded = append(bounded, ok)
+				}
+				sink := &contextSink{onCall: func(ctx context.Context, _ string) {
+					record(ctx)
+				}}
+				sender := &contextSender{onSend: func(ctx context.Context, _ notify.Message) error {
+					record(ctx)
+					return nil
+				}}
+				monitor := NewMonitor(nil, sender, Settings{ServerName: serverName}, sink)
+				monitor.sendSlice = mode.slice
+
+				tc.call(t.Context(), monitor)
+
+				if len(left) != 1 || bounded[0] != (mode.slice > 0) {
+					t.Fatalf("expected one call bounded=%t, got remaining %v with deadlines %v", mode.slice > 0, left, bounded)
+				}
+				if bounded[0] && (left[0] > notify.SendSlice || left[0] < notify.SendSlice-time.Second) {
+					t.Fatalf("expected the call to be bounded by %v, got %v left", notify.SendSlice, left[0])
+				}
+			})
+		}
+	}
+}
+
+func TestMonitorHandleReportsProgressBetweenASettleAndTheSinks(t *testing.T) {
+	t.Parallel()
+
+	started := time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC)
+	tests := []struct {
+		name  string
+		after time.Duration
+		want  int32
+	}{
+		{name: "replay that keeps going", after: -time.Minute, want: 1},
+		{name: "replay that ends on the record", after: time.Minute, want: 2},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var reports atomic.Int32
+			observed := int32(-1)
+			sink := &contextSink{onCall: func(_ context.Context, call string) {
+				if call == "observe" {
+					observed = reports.Load()
+				}
+			}}
+			monitor := NewMonitor(nil, nil, Settings{ServerName: serverName}, sink)
+
+			monitor.handle(t.Context(), journal.Entry{Cursor: "k=fresh;i=1", At: started.Add(tc.after), Message: "fresh"},
+				&position{}, journal.NewBacklog(time.Minute, true, time.Hour), started, func() { reports.Add(1) })
+
+			if observed != tc.want {
+				t.Fatalf("expected the sinks to see %d progress reports, got %d", tc.want, observed)
+			}
+		})
+	}
 }
 
 func TestConfirmWaitsForEverySink(t *testing.T) {

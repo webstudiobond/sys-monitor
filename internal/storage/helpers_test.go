@@ -116,6 +116,14 @@ func (s *fakeSender) recover() {
 	s.failures = 0
 }
 
+type contextSender struct {
+	onSend func(context.Context, notify.Message) error
+}
+
+func (s *contextSender) Send(ctx context.Context, message notify.Message) error {
+	return s.onSend(ctx, message)
+}
+
 func (s *fakeSender) expectSilence(t *testing.T) {
 	t.Helper()
 

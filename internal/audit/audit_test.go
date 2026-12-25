@@ -12,6 +12,7 @@ import (
 
 	"github.com/webstudiobond/sys-monitor/internal/config"
 	"github.com/webstudiobond/sys-monitor/internal/journal"
+	"github.com/webstudiobond/sys-monitor/internal/notify"
 	"github.com/webstudiobond/sys-monitor/internal/state"
 )
 
@@ -28,7 +29,7 @@ func TestNewMonitorReadsItsSettings(t *testing.T) {
 	monitor := NewMonitor(nil, nil, Settings{StatePath: path})
 	if monitor.path != path || monitor.grace != journal.BacklogGrace || monitor.collectLimit != journal.BacklogLimit ||
 		monitor.retryBase != sendRetryBase || monitor.streamBase != journal.RetryBase || monitor.heartbeat != heartbeatInterval ||
-		monitor.tick != progressInterval || monitor.oversizedWindow != oversizedAlertWindow {
+		monitor.tick != progressInterval || monitor.oversizedWindow != oversizedAlertWindow || monitor.sendSlice != notify.SendSlice {
 		t.Fatalf("unexpected monitor defaults: %+v", monitor)
 	}
 	if bare := NewMonitor(nil, nil, Settings{}); bare.path != "" {
@@ -975,6 +976,40 @@ func TestRunKeepsTheDeliveryBackoffAcrossStreamRestarts(t *testing.T) {
 
 	if got := h.sender.calls.Load(); got != 1 {
 		t.Fatalf("expected the failed delivery to wait for its backoff across stream restarts, got %d attempts", got)
+	}
+}
+
+func TestRunReportsProgressBetweenDeliverySlices(t *testing.T) {
+	t.Parallel()
+
+	const (
+		logins  = 24
+		failing = 3
+	)
+
+	lines := make([]string, 0, logins)
+	for index := range logins {
+		lines = append(lines, liveLogin(t, index+2, "admin"+strconv.Itoa(index), strangerAddress, "key"+strconv.Itoa(index)))
+	}
+	h := newHarness(t, Settings{ServerName: serverName}, newFakeSender(0))
+	h.monitor.tick = time.Hour
+	h.monitor.retryBase = 50 * time.Millisecond
+	h.monitor.sendSlice = 10 * time.Millisecond
+	h.sender.blocked.Store(true)
+	h.start(t, journalEpisode{lines: lines})
+
+	awaitCalls(t, h.sender, failing)
+	h.sender.slow.Store(true)
+	h.sender.blocked.Store(false)
+	for range logins {
+		h.await(t)
+	}
+
+	if got := h.sender.calls.Load(); got < logins+failing {
+		t.Fatalf("expected every login to be delivered in its own slice, got %d sends", got)
+	}
+	if got := h.progress.Load(); got < 2*logins+failing {
+		t.Fatalf("expected progress to be reported before every delivery slice, got %d reports", got)
 	}
 }
 

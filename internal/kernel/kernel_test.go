@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/webstudiobond/sys-monitor/internal/journal"
+	"github.com/webstudiobond/sys-monitor/internal/notify"
 )
 
 func TestNewMonitorUsesSettingsAndIntervals(t *testing.T) {
@@ -19,7 +20,8 @@ func TestNewMonitorUsesSettingsAndIntervals(t *testing.T) {
 	}
 	if monitor.heartbeat != heartbeatInterval || monitor.tick != progressInterval || monitor.grace != journal.BacklogGrace ||
 		monitor.collectLimit != journal.BacklogLimit || monitor.streamBase != journal.RetryBase ||
-		monitor.oversizedWindow != oversizedAlertWindow || monitor.stopTimeout != stopTimeout {
+		monitor.oversizedWindow != oversizedAlertWindow || monitor.stopTimeout != stopTimeout ||
+		monitor.sendSlice != notify.SendSlice {
 		t.Fatalf("unexpected monitor intervals: %+v", monitor)
 	}
 }

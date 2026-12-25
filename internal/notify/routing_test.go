@@ -162,6 +162,125 @@ func TestDispatcherFallbackTriggersOnlyWhenAllPrimaryFail(t *testing.T) {
 	}
 }
 
+func TestPrimaryBudgetKeepsHalfOfADeadlineForTheFallback(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		want     time.Duration
+		ahead    time.Duration
+		fallback bool
+		budgeted bool
+	}{
+		{
+			name:     "fallback keeps half of the deadline",
+			want:     50 * time.Second,
+			ahead:    100 * time.Second,
+			fallback: true,
+			budgeted: true,
+		},
+		{
+			name:     "fallback budget is capped by the send timeout",
+			want:     sendTimeout,
+			ahead:    10 * time.Minute,
+			fallback: true,
+			budgeted: true,
+		},
+		{name: "fallback without a deadline", fallback: true},
+		{name: "fallback after the deadline passed", ahead: -time.Second, fallback: true},
+		{name: "no fallback under a deadline", ahead: 3 * time.Minute},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			if tc.ahead != 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithDeadline(t.Context(), time.Now().Add(tc.ahead))
+				t.Cleanup(cancel)
+			}
+
+			budget, ok := primaryBudget(ctx, tc.fallback)
+			if ok != tc.budgeted {
+				t.Fatalf("expected a budget to exist=%t, got %t (%v)", tc.budgeted, ok, budget)
+			}
+			if !ok {
+				return
+			}
+			if budget > tc.want || budget < tc.want-time.Second {
+				t.Fatalf("expected a budget of about %v, got %v", tc.want, budget)
+			}
+		})
+	}
+}
+
+func TestDispatcherLeavesTheFallbackItsShareOfADeadline(t *testing.T) {
+	t.Parallel()
+
+	remaining := make(chan time.Duration, 1)
+	stalled := &contextSender{name: "stalled", onSend: func(ctx context.Context) error {
+		remaining <- deadlineIn(ctx)
+		<-ctx.Done()
+		return ctx.Err()
+	}}
+	spare := &contextSender{name: "spare", onSend: func(ctx context.Context) error {
+		return ctx.Err()
+	}}
+	routing := Routing{Default: &Route{Channels: []string{"stalled"}, Fallback: []string{"spare"}}}
+	d := NewDispatcher(routing, stalled, spare)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 400*time.Millisecond)
+	defer cancel()
+	if err := d.Send(ctx, Message{Category: CategoryAudit, Title: "blackholed"}); err != nil {
+		t.Fatalf("expected the fallback to deliver inside the deadline, got %v", err)
+	}
+	if got := <-remaining; got > 200*time.Millisecond || got < 100*time.Millisecond {
+		t.Fatalf("expected the stalled primary to be cut off at half of the deadline, got %v left", got)
+	}
+}
+
+func TestDispatcherSkipsTheFallbackForAnAlreadyEndedContext(t *testing.T) {
+	t.Parallel()
+
+	direct := &toggleSender{name: "direct", err: errSenderDown}
+	relief := &toggleSender{name: "relief"}
+	routing := Routing{Default: &Route{Channels: []string{"direct"}, Fallback: []string{"relief"}}}
+	d := NewDispatcher(routing, direct, relief)
+
+	err := d.Send(canceledContext(t), Message{Category: CategoryAudit, Title: "ended"})
+	if !errors.Is(err, errSenderDown) || !strings.Contains(err.Error(), "direct:") {
+		t.Fatalf("expected the primary failure to be reported, got %v", err)
+	}
+	if len(relief.messages()) != 0 {
+		t.Fatalf("expected no fallback attempt for an ended context, got %+v", relief.messages())
+	}
+}
+
+func TestDispatcherSkipsTheFallbackWhenTheCallerContextEndsMidSend(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	hung := &contextSender{name: "hung", onSend: func(sendCtx context.Context) error {
+		cancel()
+		<-sendCtx.Done()
+		return sendCtx.Err()
+	}}
+	backup := &toggleSender{name: "backup"}
+	routing := Routing{Default: &Route{Channels: []string{"hung"}, Fallback: []string{"backup"}}}
+	d := NewDispatcher(routing, hung, backup)
+
+	err := d.Send(ctx, Message{Category: CategoryAudit, Title: "shutdown"})
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "hung:") {
+		t.Fatalf("expected the stalled primary to be reported, got %v", err)
+	}
+	if len(backup.messages()) != 0 {
+		t.Fatalf("expected no fallback attempt once the caller context ended, got %+v", backup.messages())
+	}
+}
+
 func TestDispatcherRejectsUnknownConfiguredTarget(t *testing.T) {
 	t.Parallel()
 

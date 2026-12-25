@@ -68,6 +68,7 @@ type Monitor struct {
 	streamBase      time.Duration
 	oversizedWindow time.Duration
 	stopTimeout     time.Duration
+	sendSlice       time.Duration
 }
 
 // NewMonitor creates a monitor that hands the kernel journal to sinks and resumes from the cursor
@@ -88,6 +89,7 @@ func NewMonitor(runner cmdexec.Runner, notifier notify.Notifier, settings Settin
 		streamBase:      journal.RetryBase,
 		oversizedWindow: oversizedAlertWindow,
 		stopTimeout:     stopTimeout,
+		sendSlice:       notify.SendSlice,
 	}
 }
 

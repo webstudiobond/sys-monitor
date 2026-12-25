@@ -41,9 +41,7 @@ func (m *Monitor) watch(ctx context.Context, current *position, missed *journal.
 		case <-ticker.C:
 			report(progress)
 			now := m.clock()
-			for _, sink := range m.sinks {
-				sink.Tick(ctx, now)
-			}
+			m.tickSinks(ctx, now)
 			awaiting = m.confirm(current, awaiting)
 			if now.Sub(lastSaved) >= m.heartbeat {
 				lastSaved = now
@@ -64,12 +62,15 @@ func (m *Monitor) handle(ctx context.Context, entry journal.Entry, current *posi
 	if missed.Collecting() {
 		if entry.At.After(started) || !missed.Extend(m.grace) {
 			m.settle(ctx, missed)
+			report(progress)
 		} else {
 			record.Missed = true
 		}
 	}
+	turn, cancel := m.slice(ctx)
+	defer cancel()
 	for _, sink := range m.sinks {
-		sink.Observe(ctx, record)
+		sink.Observe(turn, record)
 	}
 }
 
@@ -80,7 +81,9 @@ func (m *Monitor) handleOversized(ctx context.Context, lastAlert *time.Time, siz
 		return
 	}
 	*lastAlert = now
-	if err := m.sender.Send(ctx, oversizedMessage(m.server, size, journal.LineLimit, now)); err != nil {
+	turn, cancel := m.slice(ctx)
+	defer cancel()
+	if err := m.sender.Send(turn, oversizedMessage(m.server, size, journal.LineLimit, now)); err != nil {
 		m.logger.Error("oversized kernel journal alert cannot be delivered", "error", err)
 	}
 }
@@ -88,9 +91,26 @@ func (m *Monitor) handleOversized(ctx context.Context, lastAlert *time.Time, siz
 func (m *Monitor) settle(ctx context.Context, missed *journal.Backlog) {
 	missed.Close()
 	now := m.clock()
+	turn, cancel := m.slice(ctx)
+	defer cancel()
 	for _, sink := range m.sinks {
-		sink.Settle(ctx, m.downtime, now)
+		sink.Settle(turn, m.downtime, now)
 	}
+}
+
+func (m *Monitor) tickSinks(ctx context.Context, now time.Time) {
+	turn, cancel := m.slice(ctx)
+	defer cancel()
+	for _, sink := range m.sinks {
+		sink.Tick(turn, now)
+	}
+}
+
+func (m *Monitor) slice(ctx context.Context) (context.Context, context.CancelFunc) {
+	if m.sendSlice <= 0 {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, m.sendSlice)
 }
 
 func (m *Monitor) confirm(current *position, wasAwaiting bool) bool {

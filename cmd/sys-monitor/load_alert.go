@@ -68,13 +68,13 @@ func watchLoad(ctx context.Context, monitor loadProbe, dispatcher *notify.Dispat
 		case <-alive.C:
 			progress()
 		case <-ticker.C:
-			checkLoad(ctx, monitor, dispatcher, &gate, now)
+			checkLoad(ctx, monitor, dispatcher, &gate, now, progress)
 			progress()
 		}
 	}
 }
 
-func checkLoad(ctx context.Context, monitor loadProbe, dispatcher *notify.Dispatcher, gate *loadAlertGate, now func() time.Time) {
+func checkLoad(ctx context.Context, monitor loadProbe, dispatcher *notify.Dispatcher, gate *loadAlertGate, now func() time.Time, progress func()) {
 	overloaded, err := monitor.Overloaded()
 	if err != nil {
 		slog.Error("load check failed", "error", err)
@@ -97,7 +97,10 @@ func checkLoad(ctx context.Context, monitor loadProbe, dispatcher *notify.Dispat
 		slog.Error("high load report failed", "error", err)
 		return
 	}
-	if err := dispatcher.Send(ctx, *message); err != nil {
+	progress()
+	turn, cancel := context.WithTimeout(ctx, notify.SendSlice)
+	defer cancel()
+	if err := dispatcher.Send(turn, *message); err != nil {
 		slog.Error("high load notification failed", "error", err)
 		return
 	}

@@ -186,15 +186,22 @@ func (p *pipeline) deferLogin(item *missedLogin, now time.Time) {
 	p.queue = append(p.queue, staged{backlog: batch, cursor: p.seen, at: item.at})
 }
 
+func (p *pipeline) ready() bool {
+	return len(p.queue) > 0 && p.queue[0].backlog == nil
+}
+
 func (p *pipeline) deliver(ctx context.Context, notifier notify.Notifier, now time.Time) (bool, error) {
 	delivered := false
-	for len(p.queue) > 0 && p.queue[0].backlog == nil {
+	for p.ready() && ctx.Err() == nil {
 		head := &p.queue[0]
 		message, sendable := p.messageFor(head, now)
 		if sendable {
 			if err := notifier.Send(ctx, message); err != nil {
-				p.attempts++
-				return delivered, fmt.Errorf("deliver notification: %w", err)
+				if !delivered || ctx.Err() == nil {
+					p.attempts++
+					return delivered, fmt.Errorf("deliver notification: %w", err)
+				}
+				break
 			}
 			p.attempts = 0
 			p.recent.remember(head.identity, now)

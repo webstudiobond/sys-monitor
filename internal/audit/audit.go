@@ -53,6 +53,7 @@ type Monitor struct {
 	streamBase      time.Duration
 	repeat          time.Duration
 	oversizedWindow time.Duration
+	sendSlice       time.Duration
 }
 
 // NewMonitor creates a monitor that resumes from the position stored at settings.StatePath.
@@ -73,6 +74,7 @@ func NewMonitor(runner cmdexec.Runner, notifier notify.Notifier, settings Settin
 		streamBase:      journal.RetryBase,
 		repeat:          settings.RepeatWindow,
 		oversizedWindow: oversizedAlertWindow,
+		sendSlice:       notify.SendSlice,
 	}
 }
 

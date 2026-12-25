@@ -208,6 +208,27 @@ func (s *attemptSender) Send(context.Context, Message) error {
 	return retryable(errSenderDown)
 }
 
+type contextSender struct {
+	onSend func(context.Context) error
+	name   string
+}
+
+func (s *contextSender) Name() string {
+	return s.name
+}
+
+func (s *contextSender) Send(ctx context.Context, _ Message) error {
+	return s.onSend(ctx)
+}
+
+func deadlineIn(ctx context.Context) time.Duration {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return 0
+	}
+	return time.Until(deadline)
+}
+
 func startRetryWorker(t *testing.T, sender Sender) (*channelRetryWorker, context.CancelFunc, <-chan struct{}) {
 	t.Helper()
 

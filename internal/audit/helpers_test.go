@@ -149,6 +149,7 @@ type fakeSender struct {
 	sent     chan notify.Message
 	failures int
 	blocked  atomic.Bool
+	slow     atomic.Bool
 	calls    atomic.Int32
 }
 
@@ -160,17 +161,54 @@ func (s *fakeSender) Name() string {
 	return "fake"
 }
 
-func (s *fakeSender) Send(_ context.Context, message notify.Message) error {
+func (s *fakeSender) Send(ctx context.Context, message notify.Message) error {
 	s.calls.Add(1)
 	if s.failures > 0 {
 		s.failures--
 		return errChannelDown
+	}
+	if s.slow.Load() {
+		<-ctx.Done()
 	}
 	if s.blocked.Load() {
 		return errChannelDown
 	}
 	s.sent <- message
 	return nil
+}
+
+func awaitCalls(t *testing.T, sender *fakeSender, want int32) {
+	t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for sender.calls.Load() < want && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := sender.calls.Load(); got < want {
+		t.Fatalf("timed out waiting for %d sends, got %d", want, got)
+	}
+}
+
+type contextSender struct {
+	onSend func(context.Context, notify.Message) error
+	calls  atomic.Int32
+}
+
+func (*contextSender) Name() string {
+	return "context"
+}
+
+func (s *contextSender) Send(ctx context.Context, message notify.Message) error {
+	s.calls.Add(1)
+	return s.onSend(ctx, message)
+}
+
+func deadlineIn(ctx context.Context) (time.Duration, bool) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return 0, false
+	}
+	return time.Until(deadline), true
 }
 
 type harness struct {

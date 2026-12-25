@@ -267,6 +267,56 @@ func (s *fakeSender) messages() []notify.Message {
 	return append([]notify.Message(nil), s.sent...)
 }
 
+type contextSink struct {
+	onCall func(context.Context, string)
+}
+
+func (s *contextSink) Observe(ctx context.Context, _ Record) {
+	s.onCall(ctx, "observe")
+}
+
+func (s *contextSink) Settle(ctx context.Context, _ time.Duration, _ time.Time) {
+	s.onCall(ctx, "settle")
+}
+
+func (s *contextSink) Tick(ctx context.Context, _ time.Time) {
+	s.onCall(ctx, "tick")
+}
+
+func (*contextSink) Stop(context.Context, time.Time) {}
+
+func (*contextSink) Pending() bool {
+	return false
+}
+
+type contextSender struct {
+	onSend func(context.Context, notify.Message) error
+}
+
+func (s *contextSender) Send(ctx context.Context, message notify.Message) error {
+	return s.onSend(ctx, message)
+}
+
+func deadlineIn(ctx context.Context) (time.Duration, bool) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return 0, false
+	}
+	return time.Until(deadline), true
+}
+
+func awaitProgress(t *testing.T, progress *atomic.Int32, want int32) {
+	t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for progress.Load() < want && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := progress.Load(); got < want {
+		t.Fatalf("timed out waiting for %d progress reports, got %d", want, got)
+	}
+}
+
 type harness struct {
 	journal  *fakeJournal
 	sender   *fakeSender

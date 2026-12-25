@@ -57,7 +57,9 @@ func pruneWindow(events []time.Time, window time.Duration, now time.Time) []time
 	return kept
 }
 
-// Send delivers the message according to configured routing, escalation, and fallback rules.
+// Send delivers the message according to configured routing, escalation, and fallback rules. A
+// context with a deadline keeps half of the remaining time for the fallback channels, and once the
+// context has ended no fallback is tried any more.
 func (d *Dispatcher) Send(ctx context.Context, msg Message) error {
 	if len(d.order) == 0 {
 		return errNoSenders
@@ -74,14 +76,14 @@ func (d *Dispatcher) Send(ctx context.Context, msg Message) error {
 		targets = appendUniqueChannels(targets, route.Escalate.Channels)
 	}
 
-	delivered, failed := d.sendBatch(ctx, msg, targets)
+	delivered, failed := d.sendPrimary(ctx, msg, route, targets)
 	if len(delivered) > 0 {
 		d.escalation.recordDelivered(msg.Category, route.Escalate, d.now())
 		d.handlePartialFailure(msg, delivered, failed)
 		return nil
 	}
 
-	if len(route.Fallback) == 0 {
+	if len(route.Fallback) == 0 || ctx.Err() != nil {
 		return joinChannelErrors(failed)
 	}
 
@@ -97,6 +99,31 @@ func (d *Dispatcher) Send(ctx context.Context, msg Message) error {
 		return nil
 	}
 	return joinChannelErrors(slices.Concat(failed, fbFailed))
+}
+
+func (d *Dispatcher) sendPrimary(ctx context.Context, msg Message, route *Route, targets []string) (delivered []string, failed []ChannelError) {
+	budget, ok := primaryBudget(ctx, len(route.Fallback) > 0)
+	if !ok {
+		return d.sendBatch(ctx, msg, targets)
+	}
+	primary, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	return d.sendBatch(primary, msg, targets)
+}
+
+func primaryBudget(ctx context.Context, fallback bool) (time.Duration, bool) {
+	if !fallback {
+		return 0, false
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return 0, false
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return 0, false
+	}
+	return min(sendTimeout, remaining/2), true
 }
 
 func (d *Dispatcher) deliverTargets(ctx context.Context, msg Message, targets []string) error {

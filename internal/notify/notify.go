@@ -13,6 +13,11 @@ import (
 	"time"
 )
 
+// SendSlice is how long a caller that has to keep its own loop responsive may let one delivery
+// take. A context bounded by it keeps the loop inside the watchdog budget of the daemon, and the
+// dispatcher leaves the fallback channels their share of that time.
+const SendSlice = 45 * time.Second
+
 const sendTimeout = 60 * time.Second
 
 var (

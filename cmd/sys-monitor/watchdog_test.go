@@ -21,10 +21,10 @@ func TestWatchdogInterval(t *testing.T) {
 		want    time.Duration
 	}{
 		{name: "unset", wantErr: "no watchdog timeout"},
-		{name: "sixty seconds", raw: "60000000", want: 30 * time.Second},
-		{name: "two seconds", raw: "2000000", want: time.Second},
+		{name: "sixty seconds", raw: "60000000", want: 20 * time.Second},
+		{name: "two seconds", raw: "2000000", want: 2 * time.Second / 3},
 		{name: "below the minimum", raw: "1500000", wantErr: `WATCHDOG_USEC "1500000" is below the supported minimum of 2s`},
-		{name: "capped", raw: "9223372036854775807", want: maximumWatchdogTime / 2},
+		{name: "capped", raw: "9223372036854775807", want: maximumWatchdogTime / 3},
 		{name: "not a number", raw: "soon", wantErr: `malformed WATCHDOG_USEC "soon"`},
 		{name: "zero", raw: "0", wantErr: `malformed WATCHDOG_USEC "0"`},
 	}
@@ -49,7 +49,7 @@ func TestWatchdogIntervalChecksWatchdogPID(t *testing.T) {
 		wantErr string
 		want    time.Duration
 	}{
-		{name: "own process", raw: strconv.Itoa(os.Getpid()), want: 30 * time.Second},
+		{name: "own process", raw: strconv.Itoa(os.Getpid()), want: 20 * time.Second},
 		{name: "another process", raw: "1", wantErr: "no watchdog timeout"},
 		{name: "not a number", raw: "systemd", wantErr: `malformed WATCHDOG_PID "systemd"`},
 		{name: "zero", raw: "0", wantErr: `malformed WATCHDOG_PID "0"`},

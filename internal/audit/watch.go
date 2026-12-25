@@ -45,6 +45,7 @@ func (m *Monitor) watch(ctx context.Context, tracker *pipeline, missed *journal.
 				m.confirm(tracker, now)
 			}
 		case <-retry:
+			report(progress)
 			retry = m.dispatch(ctx, tracker)
 		case <-missed.Deadline():
 			m.settle(tracker, missed)
@@ -84,7 +85,9 @@ func (m *Monitor) handleOversized(ctx context.Context, lastAlert *time.Time, siz
 		return
 	}
 	*lastAlert = now
-	if err := m.sender.Send(ctx, oversizedMessage(m.server, size, journal.LineLimit, now)); err != nil {
+	turn, cancel := m.slice(ctx)
+	defer cancel()
+	if err := m.sender.Send(turn, oversizedMessage(m.server, size, journal.LineLimit, now)); err != nil {
 		m.logger.Error("oversized journal alert cannot be delivered", "error", err)
 	}
 }
@@ -101,7 +104,9 @@ func (m *Monitor) dispatch(ctx context.Context, tracker *pipeline) <-chan time.T
 		return time.After(retryWait(now, tracker.retryAt))
 	}
 	tracker.retryAt = time.Time{}
-	delivered, err := tracker.deliver(ctx, m.sender, now)
+	turn, cancel := m.slice(ctx)
+	defer cancel()
+	delivered, err := tracker.deliver(turn, m.sender, now)
 	if delivered && tracker.acked != tracker.persisted {
 		m.confirm(tracker, now)
 	}
@@ -110,6 +115,9 @@ func (m *Monitor) dispatch(ctx context.Context, tracker *pipeline) <-chan time.T
 		m.logger.Error("SSH login notification failed, retrying", "error", err, "attempt", tracker.attempts)
 		tracker.retryAt = now.Add(wait)
 		return time.After(wait)
+	}
+	if tracker.ready() {
+		return time.After(0)
 	}
 	return nil
 }
@@ -151,8 +159,17 @@ func (m *Monitor) restart(ctx context.Context, supervisor *journal.Supervisor, r
 	}
 }
 
+func (m *Monitor) slice(ctx context.Context) (context.Context, context.CancelFunc) {
+	if m.sendSlice <= 0 {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, m.sendSlice)
+}
+
 func (m *Monitor) selfAlert(ctx context.Context, failures int, cause error) {
-	if err := m.sender.Send(ctx, streamMessage(m.server, failures, cause, m.clock())); err != nil {
+	turn, cancel := m.slice(ctx)
+	defer cancel()
+	if err := m.sender.Send(turn, streamMessage(m.server, failures, cause, m.clock())); err != nil {
 		m.logger.Error("journal stream alert cannot be delivered", "error", err)
 	}
 }

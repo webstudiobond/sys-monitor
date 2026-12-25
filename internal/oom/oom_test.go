@@ -1,9 +1,12 @@
 package oom
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/webstudiobond/sys-monitor/internal/notify"
 )
 
 func TestNewSinkStartsIdle(t *testing.T) {
@@ -187,13 +190,7 @@ func TestMissedKillsAreReportedOnSettle(t *testing.T) {
 	t.Parallel()
 
 	r := newRig(15*time.Minute, 0)
-	for _, record := range memcgEvent(alertBase.Add(-time.Hour)) {
-		record.Missed = true
-		r.observe(t, record)
-	}
-	second := killRecord("k5", alertBase.Add(-30*time.Minute), "cache-node", 502)
-	second.Missed = true
-	r.observe(t, second)
+	replayMissedKills(t, r.sink)
 	if got := r.sender.messages(); len(got) != 0 || !r.sink.Pending() {
 		t.Fatalf("expected missed kills to wait for the settle, got %+v", got)
 	}
@@ -219,6 +216,66 @@ func TestSettleWithoutMissedKillsDoesNothing(t *testing.T) {
 	r.sink.Settle(t.Context(), time.Hour, alertBase)
 	if r.sender.calls != 0 || r.sink.Pending() {
 		t.Fatal("expected a settle without replayed kills to stay silent")
+	}
+}
+
+func TestFlushTellsASpentSliceFromAFailure(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		cutAt    int
+		sent     int
+		attempts int
+	}{
+		{name: "slice spent after a delivery", cutAt: 2, sent: 1},
+		{name: "slice spent on the first delivery", cutAt: 1, attempts: 1},
+		{name: "slice already spent"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := context.WithCancel(t.Context())
+			t.Cleanup(cancel)
+			calls := 0
+			var sent []notify.Message
+			sender := &contextSender{onSend: func(turn context.Context, message notify.Message) error {
+				calls++
+				if calls == tc.cutAt {
+					cancel()
+					return turn.Err()
+				}
+				sent = append(sent, message)
+				return nil
+			}}
+			sink := NewSink(sender, Settings{ServerName: "replay.example.net", Window: 15 * time.Minute})
+			sink.clock = func() time.Time { return alertBase }
+			replayMissedKills(t, sink)
+			if tc.cutAt == 0 {
+				cancel()
+			}
+
+			sink.Settle(ctx, 2*time.Hour, alertBase)
+
+			if len(sent) != tc.sent || calls != tc.cutAt {
+				t.Fatalf("expected %d of %d sends to deliver, got %d of %d", tc.sent, tc.cutAt, len(sent), calls)
+			}
+			wantRetry := time.Time{}
+			if tc.attempts > 0 {
+				wantRetry = alertBase.Add(sendRetryBase)
+			}
+			if sink.outbox.attempts != tc.attempts || !sink.outbox.retryAt.Equal(wantRetry) || !sink.Pending() {
+				t.Fatalf("expected %d attempts and the rest still owed, got %+v", tc.attempts, sink.outbox)
+			}
+
+			sink.Tick(t.Context(), alertBase.Add(sendRetryBase))
+
+			if len(sent) != 2 || sink.Pending() {
+				t.Fatalf("expected the next tick to deliver the rest without a penalty, got %+v", sent)
+			}
+		})
 	}
 }
 

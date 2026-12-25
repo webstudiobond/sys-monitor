@@ -1,9 +1,13 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/webstudiobond/sys-monitor/internal/notify"
 )
 
 func TestWatchLoadReportsOverloadedHost(t *testing.T) {
@@ -146,6 +150,31 @@ func TestWatchLoadSurvivesDeliveryFailure(t *testing.T) {
 	sender.await(t)
 	if probe.reports.Load() < 2 {
 		t.Fatalf("expected the failed delivery not to trigger cooldown, got %d reports", probe.reports.Load())
+	}
+}
+
+func TestCheckLoadBoundsTheSendWithASlice(t *testing.T) {
+	t.Parallel()
+
+	probe := &fakeLoadProbe{interval: time.Hour, overloaded: true, server: testServerName}
+	var reports atomic.Int32
+	var left []time.Duration
+	var reported []int32
+	sender := &contextSender{onSend: func(ctx context.Context, _ notify.Message) error {
+		deadline, _ := ctx.Deadline()
+		left = append(left, time.Until(deadline))
+		reported = append(reported, reports.Load())
+		return nil
+	}}
+	gate := loadAlertGate{base: time.Hour}
+
+	checkLoad(t.Context(), probe, notify.NewDispatcher(notify.Routing{}, sender), &gate, time.Now, func() { reports.Add(1) })
+
+	if len(left) != 1 || left[0] > notify.SendSlice || left[0] < notify.SendSlice-time.Second {
+		t.Fatalf("expected the high load alert to be bounded by %v, got %v left", notify.SendSlice, left)
+	}
+	if len(reported) != 1 || reported[0] != 1 || probe.reports.Load() != 1 || gate.streak != 1 {
+		t.Fatalf("expected progress to be reported once between the report and the alert, got %v", reported)
 	}
 }
 

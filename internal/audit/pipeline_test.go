@@ -241,6 +241,66 @@ func TestPipelineDeliversInOrderAndStopsOnFailure(t *testing.T) {
 	}
 }
 
+func TestPipelineDeliverTellsASpentSliceFromAFailure(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		acked     string
+		cutAt     int
+		queued    int
+		attempts  int
+		wantErr   bool
+		delivered bool
+	}{
+		{name: "slice spent after a delivery", acked: "c1", cutAt: 2, queued: 1, delivered: true},
+		{name: "slice spent on the first delivery", acked: "c0", cutAt: 1, queued: 2, attempts: 1, wantErr: true},
+		{name: "slice already spent", acked: "c0", queued: 2},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			now := time.Now()
+			p := newPipeline(serverName, "c0", time.Time{}, 0)
+			p.observe("c1", time.Time{})
+			takeKeyLogin(p, "alice", strangerAddress, now, now)
+			p.observe("c2", time.Time{})
+			takeKeyLogin(p, "bob", officeAddress, now.Add(time.Second), now)
+
+			ctx, cancel := context.WithCancel(t.Context())
+			t.Cleanup(cancel)
+			sender := &contextSender{}
+			sender.onSend = func(turn context.Context, _ notify.Message) error {
+				if int(sender.calls.Load()) == tc.cutAt {
+					cancel()
+					return turn.Err()
+				}
+				return nil
+			}
+			if tc.cutAt == 0 {
+				cancel()
+			}
+
+			delivered, err := p.deliver(ctx, sender, now)
+
+			if delivered != tc.delivered || (err != nil) != tc.wantErr {
+				t.Fatalf("expected delivered=%t and failed=%t, got %t and %v", tc.delivered, tc.wantErr, delivered, err)
+			}
+			if tc.wantErr && !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected the cut send to report the ended context, got %v", err)
+			}
+			if got := sender.calls.Load(); int(got) != tc.cutAt {
+				t.Fatalf("expected %d sends, got %d", tc.cutAt, got)
+			}
+			if p.attempts != tc.attempts || len(p.queue) != tc.queued || p.acked != tc.acked {
+				t.Fatalf("expected %d attempts, %d queued logins, and cursor %q, got %+v", tc.attempts, tc.queued, tc.acked, p)
+			}
+		})
+	}
+}
+
 func TestPipelineDeliverWaitsForBacklogDecision(t *testing.T) {
 	t.Parallel()
 

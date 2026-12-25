@@ -148,9 +148,16 @@ func (s *Sink) flush(ctx context.Context, now time.Time) {
 	if s.outbox.empty() || now.Before(s.outbox.retryAt) {
 		return
 	}
+	sent := false
 	for !s.outbox.empty() {
+		if ctx.Err() != nil {
+			return
+		}
 		message := s.outbox.next(s.server, now)
 		if err := s.notifier.Send(ctx, message); err != nil {
+			if sent && ctx.Err() != nil {
+				return
+			}
 			s.outbox.attempts++
 			s.outbox.retryAt = now.Add(journal.Backoff(s.retryBase, s.outbox.attempts, maxSendShift, maxSendDelay))
 			s.logger.Error("OOM kill notification failed, retrying", "error", err, "attempt", s.outbox.attempts)
@@ -159,5 +166,6 @@ func (s *Sink) flush(ctx context.Context, now time.Time) {
 		s.outbox.attempts = 0
 		s.outbox.retryAt = time.Time{}
 		s.outbox.pop()
+		sent = true
 	}
 }

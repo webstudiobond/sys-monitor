@@ -53,7 +53,7 @@ func watchdogInterval() (time.Duration, error) {
 		return 0, fmt.Errorf("WATCHDOG_USEC %q is below the supported minimum of %s", raw, minimumWatchdogTime)
 	}
 	timeout := min(time.Duration(min(micros, maximumWatchdogTime.Microseconds()))*time.Microsecond, maximumWatchdogTime)
-	return timeout / 2, nil
+	return timeout / 3, nil
 }
 
 func defaultDialNotify(ctx context.Context, socket string) (notifySocket, error) {
