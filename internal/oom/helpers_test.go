@@ -16,13 +16,15 @@ import (
 )
 
 const (
-	memcgScope    = "Memory cgroup out of memory"
-	systemScope   = "Out of memory"
-	memcg         = "CONSTRAINT_MEMCG"
-	systemWide    = "CONSTRAINT_NONE"
-	scopeA        = "/system.slice/app-aaaa.scope"
-	scopeB        = "/system.slice/app-bbbb.scope"
-	invokerSuffix = " invoked oom-killer: gfp_mask=0xcc0(GFP_KERNEL), order=0, oom_score_adj=0"
+	memcgScope      = "Memory cgroup out of memory"
+	systemScope     = "Out of memory"
+	memcg           = "CONSTRAINT_MEMCG"
+	systemWide      = "CONSTRAINT_NONE"
+	scopeA          = "/system.slice/app-aaaa.scope"
+	scopeB          = "/system.slice/app-bbbb.scope"
+	invokerSuffix   = " invoked oom-killer: gfp_mask=0xcc0(GFP_KERNEL), order=0, oom_score_adj=0"
+	forgedAudit     = `audit: type=1400 audit(1766655600.123:456): apparmor="DENIED" operation="open" profile="snap.app.app" name="/tmp/x`
+	forgedAuditTail = `" pid=4242 comm="cat" requested_mask="r" denied_mask="r" fsuid=1000 ouid=0`
 )
 
 var (
@@ -62,11 +64,11 @@ func (s *fakeSender) messages() []notify.Message {
 	return append([]notify.Message(nil), s.sent...)
 }
 
-func (s *fakeSender) fail(times int) {
+func (s *fakeSender) fail() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.failures += times
+	s.failures++
 }
 
 type rig struct {
@@ -108,11 +110,21 @@ func killRecord(cursor string, at time.Time, name string, pid int) kernel.Record
 	return recordAt(cursor, at, killText(memcgScope, name, pid, 1000, 200))
 }
 
-func memcgEvent(at time.Time, pid int, name, path string) []kernel.Record {
+func memcgEvent(at time.Time) []kernel.Record {
 	return []kernel.Record{
 		recordAt("k1", at, "cache-node"+invokerSuffix),
-		recordAt("k2", at, "Memory cgroup stats for "+path+":"),
-		recordAt("k3", at, summaryText(memcg, path, path+"/init.scope", name, pid, 1000)),
-		recordAt("k4", at, killText(memcgScope, name, pid, 1000, 200)),
+		recordAt("k2", at, cgroupStatsPrefix+scopeA+":"),
+		recordAt("k3", at, summaryText(memcg, scopeA, scopeA+"/init.scope", "worker", 501, 1000)),
+		recordAt("k4", at, killText(memcgScope, "worker", 501, 1000, 200)),
 	}
+}
+
+func observeAll(tracker *killContext, records []kernel.Record) []kill {
+	var events []kill
+	for _, record := range records {
+		if event, killed := tracker.observe(record); killed {
+			events = append(events, event)
+		}
+	}
+	return events
 }

@@ -44,6 +44,7 @@ type scriptedSink struct {
 	observe func(record Record) bool
 	tick    func(now time.Time) bool
 	settle  func(downtime time.Duration) bool
+	stop    func(now time.Time) bool
 	records []Record
 	ticks   []time.Time
 	settles []time.Duration
@@ -85,6 +86,16 @@ func (s *scriptedSink) Tick(_ context.Context, now time.Time) {
 	s.ticks = append(s.ticks, now)
 	if s.tick != nil {
 		s.pending = s.tick(now)
+	}
+}
+
+func (s *scriptedSink) Stop(_ context.Context, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.events = append(s.events, "stop")
+	if s.stop != nil {
+		s.pending = s.stop(now)
 	}
 }
 
@@ -310,6 +321,16 @@ func (h *harness) loadState(t *testing.T) state.State {
 		t.Fatalf("load state: %v", err)
 	}
 	return current
+}
+
+func stateInode(t *testing.T, path string) os.FileInfo {
+	t.Helper()
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat state: %v", err)
+	}
+	return info
 }
 
 func (h *harness) start(t *testing.T, episodes ...episode) {

@@ -40,6 +40,9 @@ func TestKillContextAwaitsTheKillLineOfAFreshSummary(t *testing.T) {
 	if context.awaiting(alertBase.Add(contextTTL + time.Second)) {
 		t.Fatal("expected the hold to lapse once no kill line follows")
 	}
+	if context.awaiting(alertBase.Add(-time.Second)) {
+		t.Fatal("expected a clock that stepped back not to hold the cursor")
+	}
 
 	if _, killed := context.observe(recordAt("s2", alertBase, killText(memcgScope, "worker", 501, 1000, 200))); !killed {
 		t.Fatal("expected the kill line to be reported")
@@ -61,7 +64,7 @@ func TestKillContextAssociatesContextWithItsKill(t *testing.T) {
 	}{
 		{
 			name:    "adjacent summary",
-			records: memcgEvent(alertBase, 501, "worker", scopeA),
+			records: memcgEvent(alertBase),
 			want:    enriched(alertBase, scopeA, scopeA+"/init.scope", "cache-node"),
 		},
 		{
@@ -125,12 +128,7 @@ func TestKillContextAssociatesContextWithItsKill(t *testing.T) {
 			t.Parallel()
 
 			var context killContext
-			var events []kill
-			for _, record := range tc.records {
-				if event, killed := context.observe(record); killed {
-					events = append(events, event)
-				}
-			}
+			events := observeAll(&context, tc.records)
 			if tc.none {
 				if len(events) != 0 {
 					t.Fatalf("expected no event, got %+v", events)
@@ -139,6 +137,133 @@ func TestKillContextAssociatesContextWithItsKill(t *testing.T) {
 			}
 			if len(events) != 1 || events[0] != tc.want {
 				t.Fatalf("expected one event %+v, got %+v", tc.want, events)
+			}
+		})
+	}
+}
+
+func TestKillContextKeepsTheContextOfConsecutiveKills(t *testing.T) {
+	t.Parallel()
+
+	var context killContext
+	events := observeAll(&context, []kernel.Record{
+		recordAt("k1", alertBase, "leader-node"+invokerSuffix),
+		recordAt("k2", alertBase, cgroupStatsPrefix+scopeA+":"),
+		recordAt("k3", alertBase, summaryText(memcg, scopeA, scopeA+"/init.scope", "first", 601, 1000)),
+		recordAt("k4", alertBase, killText(memcgScope, "first", 601, 1000, 200)),
+		recordAt("k5", alertBase, killText(memcgScope, "second", 602, 1000, 200)),
+	})
+	want := kill{
+		at: alertBase, scope: memcgScope, name: "second", oomMemcg: scopeA, trigger: "leader-node",
+		pid: 602, uid: 1000, anonKB: 492032, totalKB: 2202009, score: 200,
+		memcg: true, hasUID: true, hasScore: true, hasMemory: true,
+	}
+	if len(events) != 2 || events[1] != want {
+		t.Fatalf("expected the kill that follows a kill to share its context, got %+v", events)
+	}
+}
+
+func TestKillContextForgetsTheContextOnceTheEventIsOver(t *testing.T) {
+	t.Parallel()
+
+	later := alertBase.Add(2 * time.Second)
+	tests := []struct {
+		name    string
+		between string
+	}{
+		{name: "an unrelated record", between: "EXT4-fs warning (device sda1): something unrelated"},
+		{name: "a rejected kill line", between: forgedAudit + ": Killed process 1 (systemd) total-vm:1kB" + forgedAuditTail},
+		{name: "a rejected invocation", between: forgedAudit + "y invoked oom-killer: gfp_mask=0xd0, order=0, oom_score_adj=0" + forgedAuditTail},
+		{name: "a rejected summary", between: summaryPrefix + "constraint=" + memcg + ",nodemask=(null),task=cron"},
+		{name: "a rejected stats line", between: cgroupStatsPrefix + scopeB},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var context killContext
+			events := observeAll(&context, append(memcgEvent(alertBase),
+				recordAt("u1", alertBase.Add(time.Second), tc.between),
+				killRecord("k9", later, "other", 777)))
+			want := enriched(later, "", "", "")
+			want.name, want.pid = "other", 777
+			if len(events) != 2 || events[1] != want {
+				t.Fatalf("expected the later kill to carry no context, got %+v", events)
+			}
+		})
+	}
+}
+
+func TestKillContextIgnoresForgedLinesInsideAnEvent(t *testing.T) {
+	t.Parallel()
+
+	var context killContext
+	events := observeAll(&context, []kernel.Record{
+		recordAt("k1", alertBase, "real-node"+invokerSuffix),
+		recordAt("k2", alertBase, forgedAudit+"y invoked oom-killer: gfp_mask=0xd0, order=0, oom_score_adj=0"+forgedAuditTail),
+		recordAt("k3", alertBase, forgedAudit+": Killed process 1 (systemd) total-vm:1kB"+forgedAuditTail),
+		recordAt("k4", alertBase, killText(systemScope, "worker", 501, 1000, 200)),
+	})
+	if want := systemWideKill(alertBase, "", "real-node"); len(events) != 1 || events[0] != want {
+		t.Fatalf("expected the real kill to keep its own trigger, got %+v", events)
+	}
+}
+
+func TestKillContextDropsThePreviousHeaderWhenANewOneBegins(t *testing.T) {
+	t.Parallel()
+
+	later := alertBase.Add(time.Second)
+	var context killContext
+	events := observeAll(&context, []kernel.Record{
+		recordAt("k1", alertBase, cgroupStatsPrefix+scopeA+":"),
+		recordAt("k2", alertBase, killText(memcgScope, "worker", 501, 1000, 200)),
+		recordAt("k3", later, "other-node"+invokerSuffix),
+		recordAt("k4", later, killText(memcgScope, "second", 502, 1000, 200)),
+	})
+	want := enriched(later, "", "", "other-node")
+	want.name, want.pid = "second", 502
+	if len(events) != 2 || events[0].oomMemcg != scopeA || events[1] != want {
+		t.Fatalf("expected the new event to start without the previous cgroup, got %+v", events)
+	}
+}
+
+func TestKillContextIgnoresContextDatedAfterTheKill(t *testing.T) {
+	t.Parallel()
+
+	header := alertBase.Add(time.Hour)
+	var context killContext
+	events := observeAll(&context, []kernel.Record{
+		recordAt("k1", header, "early-node"+invokerSuffix),
+		recordAt("k2", header, cgroupStatsPrefix+scopeA+":"),
+		recordAt("k3", header, summaryText(memcg, scopeA, scopeA, "worker", 501, 1000)),
+		recordAt("k4", alertBase, killText(memcgScope, "worker", 501, 1000, 200)),
+	})
+	if len(events) != 1 || events[0] != enriched(alertBase, "", "", "") {
+		t.Fatalf("expected a kill dated before its header to carry no context, got %+v", events)
+	}
+}
+
+func TestFresh(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		elapsed time.Duration
+		want    bool
+	}{
+		{name: "same instant", want: true},
+		{name: "end of the lifetime", elapsed: contextTTL, want: true},
+		{name: "past the lifetime", elapsed: contextTTL + time.Nanosecond},
+		{name: "clock stepped back", elapsed: -time.Nanosecond},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := fresh(alertBase.Add(tc.elapsed), alertBase); got != tc.want {
+				t.Fatalf("expected %v for %+v, got %v", tc.want, tc.elapsed, got)
 			}
 		})
 	}
@@ -232,11 +357,27 @@ func TestParseKill(t *testing.T) {
 			killed: true,
 		},
 		{
-			name:   "long name and scope are cut to their limits",
-			line:   strings.Repeat("s", 400) + ": Killed process 16 (" + strings.Repeat("n", 200) + ")",
-			want:   kill{scope: strings.Repeat("s", maxScopeBytes), name: strings.Repeat("n", maxNameBytes), pid: 16},
+			name:   "long name is cut to its limit",
+			line:   killText(systemScope, strings.Repeat("n", 200), 16, 0, 0),
+			want:   kill{scope: systemScope, name: strings.Repeat("n", maxNameBytes), pid: 16, anonKB: 492032, totalKB: 2202009, hasUID: true, hasScore: true, hasMemory: true},
 			killed: true,
 		},
+		{
+			name:   "kill of the allocating task",
+			line:   "Out of memory (oom_kill_allocating_task): Killed process 3 (db) total-vm:64kB",
+			want:   kill{scope: "Out of memory (oom_kill_allocating_task)", name: "db", pid: 3, totalKB: 64, hasMemory: true},
+			killed: true,
+		},
+		{
+			name:   "line without a scope on kernels before 5.4",
+			line:   "Killed process 4 (mail) total-vm:64kB, anon-rss:32kB",
+			want:   kill{name: "mail", pid: 4, anonKB: 32, totalKB: 64, hasMemory: true},
+			killed: true,
+		},
+		{name: "forged kill inside an audit line", line: forgedAudit + ": Killed process 1 (systemd) total-vm:999999kB" + forgedAuditTail},
+		{name: "unknown scope", line: "Killed by the kernel: Killed process 5 (web)"},
+		{name: "scope not at the start of the line", line: "xOut of memory: Killed process 5 (web)"},
+		{name: "allocating task variant of a cgroup kill", line: "Memory cgroup out of memory (oom_kill_allocating_task): Killed process 5 (web)"},
 		{name: "not a kill", line: "Invoked oom-killer: gfp_mask=0xcc0(GFP_KERNEL)"},
 		{name: "missing pid", line: "Out of memory: Killed process zero (queue)"},
 		{name: "pid beyond the kernel range", line: "Out of memory: Killed process 4294967296 (queue)"},
@@ -349,8 +490,12 @@ func TestParseInvocation(t *testing.T) {
 		{name: "invoker", line: "cache-node" + invokerSuffix, want: &invocation{name: "cache-node", at: at}},
 		{name: "name with spaces", line: "  node worker " + invokerSuffix, want: &invocation{name: "node worker", at: at}},
 		{name: "escape sequence in the name", line: "\x1b[0mnode" + invokerSuffix, want: &invocation{name: `\x1b[0mnode`, at: at}},
-		{name: "long name is cut", line: strings.Repeat("t", 100) + invokerSuffix, want: &invocation{name: strings.Repeat("t", maxTriggerBytes), at: at}},
-		{name: "empty name", line: invokerSuffix, want: &invocation{at: at}},
+		{name: "layout of kernel 4.19", line: "cache-node invoked oom-killer: gfp_mask=0xcc0(GFP_KERNEL), nodemask=(null), order=0, oom_score_adj=0", want: &invocation{name: "cache-node", at: at}},
+		{name: "longest name", line: "abcdefghijklmno" + invokerSuffix, want: &invocation{name: "abcdefghijklmno", at: at}},
+		{name: "name beyond the kernel limit", line: "abcdefghijklmnop" + invokerSuffix},
+		{name: "empty name", line: invokerSuffix},
+		{name: "blank name", line: "   " + invokerSuffix},
+		{name: "forged invocation inside an audit line", line: forgedAudit + "y invoked oom-killer: gfp_mask=0xd0, order=0, oom_score_adj=0" + forgedAuditTail},
 		{name: "not an invocation", line: "cache-node invoked something else:"},
 	}
 

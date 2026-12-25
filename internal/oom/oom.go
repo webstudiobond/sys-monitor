@@ -35,8 +35,8 @@ type Sink struct {
 	window    *killWindow
 	missed    *missedKills
 	outbox    outbox
-	context   killContext
 	server    string
+	context   killContext
 	base      time.Duration
 	nextSize  time.Duration
 	retryBase time.Duration
@@ -88,6 +88,15 @@ func (s *Sink) Settle(ctx context.Context, downtime time.Duration, now time.Time
 // Tick closes a condensation window whose time has passed and retries undelivered alerts.
 func (s *Sink) Tick(ctx context.Context, now time.Time) {
 	if s.window != nil && !now.Before(s.window.deadline) {
+		s.closeWindow()
+	}
+	s.flush(ctx, now)
+}
+
+// Stop reports at once the kills that wait for the condensation window, so a restart neither loses
+// nor replays them. An alert whose delivery failed lately still waits for its retry.
+func (s *Sink) Stop(ctx context.Context, now time.Time) {
+	if s.window != nil {
 		s.closeWindow()
 	}
 	s.flush(ctx, now)

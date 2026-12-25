@@ -119,7 +119,7 @@ func TestKernelConsumersForFollowsTheSwitches(t *testing.T) {
 func TestKernelMonitorReportsOOMKillsThroughTheRealPipeline(t *testing.T) {
 	t.Parallel()
 
-	at := time.Now().Add(time.Hour)
+	at := time.Now()
 	path := filepath.Join(t.TempDir(), "state.json")
 	runner := &streamRunner{lines: []string{
 		journalJSON(t, "s=k;i=1", at, "cache-node invoked oom-killer: gfp_mask=0xcc0(GFP_KERNEL), order=0, oom_score_adj=0"),

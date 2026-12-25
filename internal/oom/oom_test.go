@@ -22,7 +22,7 @@ func TestObserveReportsTheFirstKillAtOnce(t *testing.T) {
 	t.Parallel()
 
 	r := newRig(15*time.Minute, 0)
-	r.observe(t, memcgEvent(alertBase, 501, "worker", scopeA)...)
+	r.observe(t, memcgEvent(alertBase)...)
 
 	messages := r.sender.messages()
 	if len(messages) != 1 || messages[0].Category != "oom" || !strings.Contains(messages[0].Body, "Victim: worker (pid 501") {
@@ -187,7 +187,7 @@ func TestMissedKillsAreReportedOnSettle(t *testing.T) {
 	t.Parallel()
 
 	r := newRig(15*time.Minute, 0)
-	for _, record := range memcgEvent(alertBase.Add(-time.Hour), 501, "worker", scopeA) {
+	for _, record := range memcgEvent(alertBase.Add(-time.Hour)) {
 		record.Missed = true
 		r.observe(t, record)
 	}
@@ -251,6 +251,93 @@ func TestPendingHoldsTheCursorBetweenSummaryAndKill(t *testing.T) {
 	}
 }
 
+func TestPendingIgnoresAClockThatSteppedBackwards(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(15*time.Minute, 0)
+	r.observe(t, recordAt("k1", alertBase, summaryText(memcg, scopeA, scopeA, "worker", 501, 1000)))
+	r.now = alertBase.Add(-time.Hour)
+	if r.sink.Pending() {
+		t.Fatal("expected a clock that stepped back not to freeze the cursor")
+	}
+}
+
+func TestStopReportsTheKillsThatWaitForTheWindow(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(15*time.Minute, 0)
+	r.observe(t, killRecord("k1", alertBase, "worker", 501))
+	r.now = alertBase.Add(time.Minute)
+	r.observe(t, killRecord("k2", r.now, "cache-node", 502))
+	if !r.sink.Pending() {
+		t.Fatal("expected the condensed kill to hold the cursor")
+	}
+
+	r.sink.Stop(t.Context(), r.now)
+
+	messages := r.sender.messages()
+	if len(messages) != 2 || !strings.Contains(messages[1].Body, "OOM kills: 1\n") {
+		t.Fatalf("expected a stop to deliver the summary of the condensed kills, got %+v", messages)
+	}
+	if r.sink.Pending() || r.sink.window != nil {
+		t.Fatalf("expected the stopped sink to hold nothing back: %+v", r.sink.window)
+	}
+}
+
+func TestStopWithoutCondensedKillsSendsNothing(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(15*time.Minute, 0)
+	r.observe(t, killRecord("k1", alertBase, "worker", 501))
+
+	r.sink.Stop(t.Context(), alertBase)
+
+	if r.sender.calls != 1 || r.sink.window != nil || r.sink.Pending() {
+		t.Fatalf("expected a stop without condensed kills to stay silent, got %d attempts and window %+v", r.sender.calls, r.sink.window)
+	}
+}
+
+func TestStopOnAnIdleSinkSendsNothing(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(15*time.Minute, 0)
+	r.sink.Stop(t.Context(), alertBase)
+	if r.sender.calls != 0 || r.sink.Pending() {
+		t.Fatalf("expected a stop on an idle sink to change nothing, got %d attempts", r.sender.calls)
+	}
+}
+
+func TestStopDoesNotBypassTheRetryBackoff(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(15*time.Minute, 0)
+	r.sender.fail()
+	r.observe(t, killRecord("k1", alertBase, "worker", 501))
+
+	r.now = alertBase.Add(time.Second)
+	r.sink.Stop(t.Context(), r.now)
+
+	if r.sender.calls != 1 || !r.sink.Pending() {
+		t.Fatalf("expected a stop to respect the retry backoff, got %d attempts", r.sender.calls)
+	}
+}
+
+func TestStopDeliversOnceTheBackoffHasPassed(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(15*time.Minute, 0)
+	r.sender.fail()
+	r.observe(t, killRecord("k1", alertBase, "worker", 501))
+
+	r.now = alertBase.Add(sendRetryBase)
+	r.sink.Stop(t.Context(), r.now)
+
+	messages := r.sender.messages()
+	if len(messages) != 1 || r.sender.calls != 2 || r.sink.Pending() {
+		t.Fatalf("expected a stop to deliver an alert whose backoff passed, got %d attempts and %+v", r.sender.calls, messages)
+	}
+}
+
 func TestFailedDeliveryRetriesWithBackoff(t *testing.T) {
 	t.Parallel()
 
@@ -283,7 +370,7 @@ func TestDigestKeepsItsIDAcrossRetries(t *testing.T) {
 	r.observe(t, killRecord("k1", alertBase, "worker", 501))
 	r.now = alertBase.Add(time.Minute)
 	r.observe(t, killRecord("k2", r.now, "worker", 502))
-	r.sender.fail(1)
+	r.sender.fail()
 	r.sink.Tick(t.Context(), alertBase.Add(15*time.Minute))
 	digestID := r.sink.outbox.digest.id
 
@@ -327,7 +414,7 @@ func TestKillAfterTheDeadlineJoinsTheSummaryWhileDeliveryIsDown(t *testing.T) {
 	r.observe(t, killRecord("k1", alertBase, "worker", 501))
 	r.now = alertBase.Add(time.Minute)
 	r.observe(t, killRecord("k2", r.now, "worker", 502))
-	r.sender.fail(1)
+	r.sender.fail()
 	r.now = alertBase.Add(16 * time.Minute)
 	r.observe(t, killRecord("k3", r.now, "browser", 503))
 	if got := r.sender.messages(); len(got) != 1 || r.sink.outbox.digest == nil || r.sink.outbox.digest.total != 2 {

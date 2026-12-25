@@ -110,6 +110,57 @@ func TestObserveReportsTheFirstErrorAtOnceWithoutABurst(t *testing.T) {
 	}
 }
 
+func TestStopReportsTheErrorsThatWaitForTheBurst(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t)
+	r.live(t.Context(), blockErrorAt(1, 1))
+	if !r.sink.Pending() {
+		t.Fatal("expected the open burst window to hold the cursor")
+	}
+
+	r.sink.Stop(t.Context(), r.now())
+
+	messages := r.sender.messages()
+	if len(messages) != 1 || r.sink.burst != nil || r.sink.Pending() {
+		t.Fatalf("expected a stop to report the open burst and release the cursor, got %+v", messages)
+	}
+	assertMessage(t, messages[0], errorTitle+serverName,
+		"Time: 2026-12-19 23:39:58\n\nBlock I/O — sdb: 1 message, 23:39:58 - 23:39:58\n  "+blockErrorAt(1, 1))
+}
+
+func TestStopDeliversOnlyReportsWhoseBackoffPassed(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t)
+	r.sink.wait = 0
+	ctx := t.Context()
+	r.sender.fail(1)
+	r.live(ctx, blockErrorAt(1, 5))
+
+	r.sink.Stop(ctx, r.now())
+	if got := r.sender.attempts(); got != 1 || !r.sink.Pending() {
+		t.Fatalf("expected a stop to respect the retry backoff, got %d attempts", got)
+	}
+
+	r.advance(time.Second)
+	r.sink.Stop(ctx, r.now())
+	messages := r.sender.messages()
+	if len(messages) != 1 || r.sender.attempts() != 2 || r.sink.Pending() {
+		t.Fatalf("expected a stop to deliver a report whose backoff passed, got %+v", messages)
+	}
+}
+
+func TestStopOnAnIdleSinkSendsNothing(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t)
+	r.sink.Stop(t.Context(), r.now())
+	if got := r.sender.attempts(); got != 0 || r.sink.Pending() {
+		t.Fatalf("expected a stop on an idle sink to change nothing, got %d attempts", got)
+	}
+}
+
 func TestObserveHoldsFurtherErrorsUntilTheCooldownExpires(t *testing.T) {
 	t.Parallel()
 

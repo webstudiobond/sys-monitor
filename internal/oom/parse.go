@@ -14,18 +14,19 @@ const (
 	maxNameBytes      = 64
 	maxTriggerBytes   = 64
 	maxScopeBytes     = 256
+	maxCommBytes      = 15
 	contextTTL        = 5 * time.Second
 	memcgConstraint   = "CONSTRAINT_MEMCG"
 	cgroupScopePrefix = "Memory cgroup"
 	cgroupStatsPrefix = "Memory cgroup stats for "
 	summaryPrefix     = "oom-kill:"
-	invokerMarker     = " invoked oom-killer:"
+	invokerMarker     = " invoked oom-killer: gfp_mask="
 	memoryTail        = ") total-vm:"
 	fallbackName      = "unknown"
 )
 
 var (
-	killLine    = regexp.MustCompile(`^(.*): Killed process (\d+) \((.*)$`)
+	killLine    = regexp.MustCompile(`^(?:(Out of memory(?: \(oom_kill_allocating_task\))?|Memory cgroup out of memory): )?Killed process (\d+) \((.*)$`)
 	summaryTail = regexp.MustCompile(`task=(.*),pid=(\d+),uid=(-?\d+)$`)
 )
 
@@ -48,10 +49,11 @@ type kill struct {
 }
 
 type killContext struct {
-	summary *oomSummary
-	invoker *invocation
-	stats   *cgroupStats
-	seen    string
+	summary  *oomSummary
+	invoker  *invocation
+	stats    *cgroupStats
+	seen     string
+	consumed bool
 }
 
 type oomSummary struct {
@@ -76,36 +78,67 @@ type cgroupStats struct {
 func (c *killContext) observe(record kernel.Record) (kill, bool) {
 	adjacent := c.summary != nil && c.summary.cursor == c.seen
 	c.seen = record.Cursor
-	message := record.Message
-	switch {
-	case strings.Contains(message, "Killed process"):
-		event, killed := parseKill(message)
-		if !killed {
-			return kill{}, false
-		}
+	if event, killed := parseKill(record.Message); killed {
 		event.at = record.At
 		c.enrich(&event, adjacent)
+		c.consumed = true
 		return event, true
-	case strings.Contains(message, invokerMarker):
-		c.invoker = parseInvocation(message, record.At)
-	case strings.HasPrefix(message, summaryPrefix):
-		if parsed := parseSummary(message); parsed != nil {
-			parsed.at = record.At
-			parsed.cursor = record.Cursor
-			c.summary = parsed
-		}
-	case strings.HasPrefix(message, cgroupStatsPrefix):
-		c.stats = parseCgroupStats(message, record.At)
+	}
+	if !c.keepHeader(record) && c.consumed {
+		c.forget()
 	}
 	return kill{}, false
 }
 
+func (c *killContext) keepHeader(record kernel.Record) bool {
+	switch {
+	case strings.Contains(record.Message, invokerMarker):
+		parsed := parseInvocation(record.Message, record.At)
+		if parsed == nil {
+			return false
+		}
+		c.begin()
+		c.invoker = parsed
+	case strings.HasPrefix(record.Message, summaryPrefix):
+		parsed := parseSummary(record.Message)
+		if parsed == nil {
+			return false
+		}
+		parsed.at = record.At
+		parsed.cursor = record.Cursor
+		c.begin()
+		c.summary = parsed
+	case strings.HasPrefix(record.Message, cgroupStatsPrefix):
+		parsed := parseCgroupStats(record.Message, record.At)
+		if parsed == nil {
+			return false
+		}
+		c.begin()
+		c.stats = parsed
+	default:
+		return false
+	}
+	return true
+}
+
+func (c *killContext) begin() {
+	if c.consumed {
+		c.forget()
+	}
+}
+
+func (c *killContext) forget() {
+	c.summary, c.invoker, c.stats, c.consumed = nil, nil, nil, false
+}
+
 func (c *killContext) enrich(event *kill, adjacent bool) {
 	event.memcg = strings.HasPrefix(event.scope, cgroupScopePrefix)
-	if c.summary != nil && (adjacent || c.summary.pid == event.pid) && fresh(event.at, c.summary.at) {
-		event.oomMemcg = c.summary.oomMemcg
-		event.taskMemcg = c.summary.taskMemcg
-		event.memcg = c.summary.constraint == memcgConstraint
+	summary := c.summary
+	c.summary = nil
+	if summary != nil && (adjacent || summary.pid == event.pid) && fresh(event.at, summary.at) {
+		event.oomMemcg = summary.oomMemcg
+		event.taskMemcg = summary.taskMemcg
+		event.memcg = summary.constraint == memcgConstraint
 	} else if event.memcg && c.stats != nil && fresh(event.at, c.stats.at) {
 		event.oomMemcg = c.stats.path
 	}
@@ -115,11 +148,12 @@ func (c *killContext) enrich(event *kill, adjacent bool) {
 }
 
 func (c *killContext) awaiting(now time.Time) bool {
-	return c.summary != nil && c.summary.cursor == c.seen && now.Sub(c.summary.at) <= contextTTL
+	return c.summary != nil && c.summary.cursor == c.seen && fresh(now, c.summary.at)
 }
 
 func fresh(at, reference time.Time) bool {
-	return at.Sub(reference) <= contextTTL
+	elapsed := at.Sub(reference)
+	return elapsed >= 0 && elapsed <= contextTTL
 }
 
 func parseKill(message string) (kill, bool) {
@@ -185,10 +219,14 @@ func parseKilobytes(raw string) uint64 {
 
 func parseInvocation(message string, at time.Time) *invocation {
 	name, _, found := strings.Cut(message, invokerMarker)
-	if !found {
+	if !found || name == "" || len(name) > maxCommBytes {
 		return nil
 	}
-	return &invocation{name: printable.Clip(strings.TrimSpace(name), maxTriggerBytes), at: at}
+	clean := printable.Clip(strings.TrimSpace(name), maxTriggerBytes)
+	if clean == "" {
+		return nil
+	}
+	return &invocation{name: clean, at: at}
 }
 
 func parseSummary(message string) *oomSummary {

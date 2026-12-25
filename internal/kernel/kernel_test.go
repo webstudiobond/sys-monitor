@@ -18,7 +18,7 @@ func TestNewMonitorUsesSettingsAndIntervals(t *testing.T) {
 		t.Fatalf("unexpected monitor settings: %+v", monitor)
 	}
 	if monitor.heartbeat != heartbeatInterval || monitor.tick != progressInterval || monitor.grace != journal.BacklogGrace ||
-		monitor.streamBase != journal.RetryBase || monitor.oversizedWindow != oversizedAlertWindow {
+		monitor.streamBase != journal.RetryBase || monitor.oversizedWindow != oversizedAlertWindow || monitor.stopTimeout != stopTimeout {
 		t.Fatalf("unexpected monitor intervals: %+v", monitor)
 	}
 }
@@ -163,5 +163,106 @@ func TestRunWithoutStatePathNeverPersists(t *testing.T) {
 
 	if _, err := os.Stat(h.path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected no state file without a state path, got %v", err)
+	}
+}
+
+func TestRunStopsTheSinksAndSavesTheCursor(t *testing.T) {
+	t.Parallel()
+
+	held := &scriptedSink{
+		observe: func(Record) bool { return true },
+		stop:    func(time.Time) bool { return false },
+	}
+	h := newHarness(t, newFakeSender(0), held)
+	h.seed(t, savedCursor, time.Now().Add(-time.Minute))
+	h.start(t, episode{lines: []string{liveLine(t, 8, "one"), liveLine(t, 9, "two")}})
+	held.awaitRecords(t, 2)
+	held.awaitTicks(t, 2)
+	if current := h.loadState(t); current.KernelCursor != savedCursor {
+		t.Fatalf("expected the cursor to wait for the sink, got %q", current.KernelCursor)
+	}
+
+	h.stop(t)
+
+	if current := h.loadState(t); current.KernelCursor != cursorAt(9) {
+		t.Fatalf("expected the stopped monitor to save the cursor its sinks accepted, got %q", current.KernelCursor)
+	}
+	if order := held.eventOrder(); order[len(order)-1] != "stop" {
+		t.Fatalf("expected the sinks to be stopped last, got %v", order)
+	}
+}
+
+func TestRunKeepsTheCursorWhileASinkStillOwesAReport(t *testing.T) {
+	t.Parallel()
+
+	held := &scriptedSink{
+		observe: func(Record) bool { return true },
+		stop:    func(time.Time) bool { return true },
+	}
+	h := newHarness(t, newFakeSender(0), held)
+	h.seed(t, savedCursor, time.Now().Add(-time.Minute))
+	h.start(t, episode{lines: []string{liveLine(t, 8, "one")}})
+	held.awaitRecords(t, 1)
+
+	h.stop(t)
+
+	if current := h.loadState(t); current.KernelCursor != savedCursor {
+		t.Fatalf("expected an owed report to keep the saved cursor, got %q", current.KernelCursor)
+	}
+	if order := held.eventOrder(); order[len(order)-1] != "stop" {
+		t.Fatalf("expected the sink to be stopped anyway, got %v", order)
+	}
+}
+
+func TestRunLeavesAnUnfinishedReplayWhole(t *testing.T) {
+	t.Parallel()
+
+	held := &scriptedSink{
+		observe: func(Record) bool { return true },
+		stop:    func(time.Time) bool { return true },
+	}
+	h := newHarness(t, newFakeSender(0), held)
+	h.monitor.grace = time.Hour
+	h.seed(t, savedCursor, time.Now().Add(-2*time.Minute))
+	h.start(t, episode{lines: []string{kernelLine(t, cursorAt(1), time.Now().Add(-time.Hour), "old")}})
+	held.awaitRecords(t, 1)
+
+	h.stop(t)
+
+	if got := held.settleCount(); got != 0 {
+		t.Fatalf("expected the stopped monitor not to settle the replay, got %d settles", got)
+	}
+	if current := h.loadState(t); current.KernelCursor != savedCursor {
+		t.Fatalf("expected the next start to replay the whole downtime, got cursor %q", current.KernelCursor)
+	}
+}
+
+func TestRunStopSavesNothingThatIsAlreadySaved(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, newFakeSender(0))
+	h.seed(t, savedCursor, time.Now().Add(-time.Minute))
+	h.start(t, episode{})
+	h.sink.awaitTicks(t, 2)
+	before := stateInode(t, h.path)
+
+	h.stop(t)
+
+	if after := stateInode(t, h.path); !os.SameFile(before, after) {
+		t.Fatal("expected a stop without new records to leave the state file alone")
+	}
+}
+
+func TestRunStopSavesNoEmptyCursor(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, newFakeSender(0))
+	h.start(t, episode{})
+	h.sink.awaitTicks(t, 2)
+
+	h.stop(t)
+
+	if _, err := os.Stat(h.path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected a stop before the first record to save nothing, got %v", err)
 	}
 }

@@ -18,6 +18,7 @@ const (
 	heartbeatInterval    = time.Minute
 	progressInterval     = 10 * time.Second
 	oversizedAlertWindow = time.Hour
+	stopTimeout          = 10 * time.Second
 )
 
 // Record is one kernel journal entry handed to sinks in journal order. Missed marks a record that
@@ -30,11 +31,13 @@ type Record struct {
 }
 
 // Sink consumes kernel records in journal order and reports them. A sink that still owes a report
-// for records it has seen holds back the persisted cursor by reporting Pending.
+// for records it has seen holds back the persisted cursor by reporting Pending. Stop is called
+// once when the monitor stops, so the sink can report at once what it was still holding back.
 type Sink interface {
 	Observe(ctx context.Context, record Record)
 	Settle(ctx context.Context, downtime time.Duration, now time.Time)
 	Tick(ctx context.Context, now time.Time)
+	Stop(ctx context.Context, now time.Time)
 	Pending() bool
 }
 
@@ -46,7 +49,9 @@ type Settings struct {
 }
 
 // Monitor follows the kernel journal, reports stream problems as healthchecks of the daemon, and
-// persists the position that every sink has fully reported.
+// persists the position that every sink has fully reported. When it stops, every sink gets the
+// chance to report what it was still holding back; the position is saved then unless a sink still
+// owes a report, whose records the next start replays as a whole.
 type Monitor struct {
 	sender          notify.Notifier
 	runner          cmdexec.Runner
@@ -61,6 +66,7 @@ type Monitor struct {
 	grace           time.Duration
 	streamBase      time.Duration
 	oversizedWindow time.Duration
+	stopTimeout     time.Duration
 }
 
 // NewMonitor creates a monitor that hands the kernel journal to sinks and resumes from the cursor
@@ -79,6 +85,7 @@ func NewMonitor(runner cmdexec.Runner, notifier notify.Notifier, settings Settin
 		grace:           journal.BacklogGrace,
 		streamBase:      journal.RetryBase,
 		oversizedWindow: oversizedAlertWindow,
+		stopTimeout:     stopTimeout,
 	}
 }
 
@@ -99,13 +106,30 @@ func (m *Monitor) Run(ctx context.Context, progress func()) {
 	for ctx.Err() == nil {
 		ran, err := m.watch(ctx, &current, missed, started, resumeSince, &lastOversized, progress)
 		if ctx.Err() != nil {
-			return
+			break
 		}
 		if ran >= journal.StableSession {
 			cursorCleared = false
 		}
 		alert := m.restart(ctx, &supervisor, ran, err, progress)
 		resumeSince, cursorCleared = m.recover(&current, started, resumeSince, alert, cursorCleared)
+	}
+	m.stop(ctx, &current)
+}
+
+func (m *Monitor) stop(ctx context.Context, current *position) {
+	bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), m.stopTimeout)
+	defer cancel()
+	now := m.clock()
+	for _, sink := range m.sinks {
+		sink.Stop(bounded, now)
+	}
+	if m.pending() {
+		return
+	}
+	current.acked = current.seen
+	if current.acked != "" && current.acked != current.persisted {
+		m.persist(current)
 	}
 }
 

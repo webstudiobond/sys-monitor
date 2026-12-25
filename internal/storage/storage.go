@@ -115,6 +115,16 @@ func (s *Sink) Tick(ctx context.Context, now time.Time) {
 	s.advance(ctx, now)
 }
 
+// Stop reports at once the errors that wait for their burst window, so a restart neither loses
+// nor replays them. A report whose delivery failed lately still waits for its retry.
+func (s *Sink) Stop(ctx context.Context, now time.Time) {
+	if s.burst != nil {
+		s.closeBurst(ctx, now)
+	} else {
+		s.deliver(ctx, now)
+	}
+}
+
 // Pending reports whether a report is still owed for records the sink has seen, which keeps the
 // shared cursor behind them. Errors that wait for a cooldown do not: their report is a summary,
 // not the one that raises the alarm.
