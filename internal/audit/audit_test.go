@@ -12,6 +12,7 @@ import (
 
 	"github.com/webstudiobond/sys-monitor/internal/config"
 	"github.com/webstudiobond/sys-monitor/internal/journal"
+	"github.com/webstudiobond/sys-monitor/internal/state"
 )
 
 func liveLogin(t *testing.T, index int, user, host, seed string) string {
@@ -20,14 +21,18 @@ func liveLogin(t *testing.T, index int, user, host, seed string) string {
 	return journalLine(t, cursorAt(index), time.Now().Add(time.Hour), keyLogin(user, host, seed))
 }
 
-func TestNewMonitorUsesDefaultStateDirectory(t *testing.T) {
+func TestNewMonitorReadsItsSettings(t *testing.T) {
 	t.Parallel()
 
-	monitor := NewMonitor(nil, nil, Settings{})
-	if monitor.path != DefaultStatePath || monitor.grace != journal.BacklogGrace || monitor.retryBase != sendRetryBase ||
+	path := filepath.Join(t.TempDir(), "state.json")
+	monitor := NewMonitor(nil, nil, Settings{StatePath: path})
+	if monitor.path != path || monitor.grace != journal.BacklogGrace || monitor.retryBase != sendRetryBase ||
 		monitor.streamBase != journal.RetryBase || monitor.heartbeat != heartbeatInterval || monitor.tick != progressInterval ||
 		monitor.oversizedWindow != oversizedAlertWindow {
 		t.Fatalf("unexpected monitor defaults: %+v", monitor)
+	}
+	if bare := NewMonitor(nil, nil, Settings{}); bare.path != "" {
+		t.Fatalf("expected a monitor without a state path to persist nothing, got %q", bare.path)
 	}
 }
 
@@ -45,11 +50,12 @@ func TestRunFirstRunFollowsTheLiveJournal(t *testing.T) {
 		t.Fatalf("unexpected login notification %q:\n%s", message.Title, message.Body)
 	}
 
-	h.assertInvocation(t, 0, "--output=json", "--output-fields=MESSAGE", "--follow", "--no-pager", linesFlag, sshUnitMatch, sshdUnitMatch)
+	h.assertInvocation(t, 0, "--output=json", "--output-fields=MESSAGE", "--follow", "--no-pager", linesFlag, sshUnitMatch, sshdUnitMatch, rootMatch)
 	if strings.Contains(h.journal.invocations()[0], afterCursorFlag) {
 		t.Fatalf("expected a first run to avoid replaying the journal, got %q", h.journal.invocations()[0])
 	}
 	h.awaitCursor(t, cursorAt(7))
+	h.assertMatchesRootOnly(t)
 	if h.progress.Load() == 0 {
 		t.Fatal("expected the monitor to report progress")
 	}
@@ -762,4 +768,205 @@ func TestRunResetsCursorClearAfterStableSession(t *testing.T) {
 	h.awaitSessions(t, 2)
 	h.expectSilence(t)
 	h.awaitCursor(t, cursorAt(1))
+}
+
+func TestRunFirstRunOwesNoResumeTime(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, Settings{ServerName: serverName}, newFakeSender(0))
+	h.start(t, journalEpisode{})
+
+	saved := h.awaitState(t, func(current state.State) bool { return !current.SavedAt.IsZero() })
+	if saved.Cursor != "" || saved.AuditResumeAt != nil {
+		t.Fatalf("expected a quiet first run to persist its heartbeat only, got cursor %q and resume time %v",
+			saved.Cursor, saved.AuditResumeAt)
+	}
+}
+
+func TestRunClearsTheResumeTimeOnceNothingIsOwed(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, Settings{ServerName: serverName}, newFakeSender(0))
+	h.start(t, journalEpisode{lines: []string{liveLogin(t, 2, "root", strangerAddress, "laptop")}})
+
+	if message := h.await(t); !strings.Contains(message.Body, "User: root") {
+		t.Fatalf("expected the login notification, got %q", message.Body)
+	}
+	saved := h.awaitState(t, func(current state.State) bool { return current.Cursor == cursorAt(2) })
+	if saved.AuditResumeAt != nil {
+		t.Fatalf("expected no resume time behind a confirmed cursor, got %v", saved.AuditResumeAt)
+	}
+	h.expectSilence(t)
+}
+
+func TestRunKeepsUndeliveredLoginsReplayableAcrossRestart(t *testing.T) {
+	t.Parallel()
+
+	accepted := time.Now().Add(-time.Minute).Truncate(time.Microsecond)
+	h := newHarness(t, Settings{ServerName: serverName}, newFakeSender(0))
+	h.sender.blocked.Store(true)
+	h.start(t, journalEpisode{lines: []string{journalLine(t, cursorAt(7), accepted, keyLogin("root", strangerAddress, "laptop"))}})
+
+	saved := h.awaitState(t, func(current state.State) bool { return !current.SavedAt.IsZero() && current.AuditResumeAt != nil })
+	if saved.Cursor != "" || !saved.AuditResumeAt.Equal(accepted) {
+		t.Fatalf("expected the heartbeat to keep the resume time behind the undelivered login, got %+v", saved)
+	}
+	h.stop(t)
+
+	restarted := newHarness(t, Settings{ServerName: serverName}, newFakeSender(0))
+	restarted.seedState(t, &saved)
+	restarted.start(t, journalEpisode{})
+	restarted.awaitSessions(t, 1)
+	restarted.assertInvocation(t, 0, sinceFlag(accepted))
+	if invocation := restarted.journal.invocations()[0]; strings.Contains(invocation, linesFlag) {
+		t.Fatalf("expected the restarted monitor to replay the undelivered login, got %q", invocation)
+	}
+}
+
+func TestRunResumesFromTheSavedResumeTime(t *testing.T) {
+	t.Parallel()
+
+	resume := time.Now().Add(-time.Hour)
+	h := newHarness(t, Settings{ServerName: serverName}, newFakeSender(0))
+	h.seedState(t, &state.State{SavedAt: time.Now().Add(-time.Minute), AuditResumeAt: &resume})
+	h.start(t, journalEpisode{})
+	h.awaitSessions(t, 1)
+
+	invocation := h.journal.invocations()[0]
+	if !strings.Contains(invocation, sinceFlag(resume)) {
+		t.Fatalf("expected the resume time to decide where the journal is read from, got %q", invocation)
+	}
+}
+
+func TestRunDropsTheResumeTimeOnceAnEmptyReplayEnds(t *testing.T) {
+	t.Parallel()
+
+	resume := time.Now().Add(-time.Hour)
+	h := newHarness(t, Settings{ServerName: serverName}, newFakeSender(0))
+	h.seedState(t, &state.State{SavedAt: time.Now().Add(-time.Minute), AuditResumeAt: &resume})
+	h.start(t, journalEpisode{})
+
+	saved := h.awaitState(t, func(current state.State) bool { return current.Cursor == "" && current.AuditResumeAt == nil })
+	h.assertInvocation(t, 0, sinceFlag(resume))
+	h.expectSilence(t)
+
+	restarted := newHarness(t, Settings{ServerName: serverName}, newFakeSender(0))
+	restarted.seedState(t, &saved)
+	restarted.start(t, journalEpisode{})
+	restarted.awaitSessions(t, 1)
+	restarted.assertInvocation(t, 0, sinceFlag(saved.SavedAt))
+}
+
+func TestRunDoesNotResurrectAClearedCursor(t *testing.T) {
+	t.Parallel()
+
+	var logs syncedBuffer
+	cause := errors.New("stream dropped")
+	missedAt := time.Now().Add(-time.Minute).Truncate(time.Microsecond)
+	episodes := []journalEpisode{
+		{lines: []string{journalLine(t, cursorAt(2), missedAt, keyLogin("root", strangerAddress, "laptop"))}, fail: cause},
+		{fail: cause},
+		{fail: cause},
+		{fail: cause},
+		{fail: cause},
+		{},
+	}
+	h := newHarness(t, Settings{ServerName: serverName}, newFakeSender(0))
+	h.monitor.logger = capturingLogger(&logs)
+	h.seed(t, cursorAt(1), 2*time.Minute)
+	h.sender.blocked.Store(true)
+	h.start(t, episodes...)
+
+	awaitLogged(t, &logs, "clearing failing journal cursor")
+	owed := h.awaitState(t, func(current state.State) bool {
+		return current.Cursor == "" && current.AuditResumeAt != nil && current.AuditResumeAt.Equal(missedAt)
+	})
+	h.sender.blocked.Store(false)
+
+	if message := h.await(t); !strings.Contains(message.Body, "User: root") {
+		t.Fatalf("expected the login read before the cursor was cleared to be delivered, got %q", message.Body)
+	}
+	h.awaitSessions(t, journal.FailureThreshold+1)
+	settled := h.awaitState(t, func(current state.State) bool { return current.Cursor == "" && current.AuditResumeAt == nil })
+	if settled.SavedAt.Before(owed.SavedAt) {
+		t.Fatalf("expected the heartbeat to drop the resume time once nothing is owed, got %+v then %+v", owed, settled)
+	}
+	h.assertInvocation(t, journal.FailureThreshold, sinceFlag(missedAt))
+	h.expectSilence(t)
+}
+
+func TestRunKeepsTheResumeTimeBehindALoginWithoutAUsableTime(t *testing.T) {
+	t.Parallel()
+
+	accepted := time.Now().Add(-time.Minute).Truncate(time.Microsecond)
+	h := newHarness(t, Settings{ServerName: serverName}, newFakeSender(0))
+	h.sender.blocked.Store(true)
+	h.seed(t, cursorAt(1), 2*time.Minute)
+	h.start(t, journalEpisode{lines: []string{
+		journalLine(t, cursorAt(2), time.Time{}, keyLogin("root", strangerAddress, "laptop")),
+		journalLine(t, cursorAt(3), accepted, passwordLogin("deploy", officeAddress)),
+	}})
+
+	saved := h.awaitState(t, func(current state.State) bool {
+		return current.AuditResumeAt != nil && current.AuditResumeAt.Equal(accepted)
+	})
+	if saved.Cursor != cursorAt(1) {
+		t.Fatalf("expected the undelivered logins to hold the confirmed cursor back, got %+v", saved)
+	}
+	h.assertInvocation(t, 0, afterCursorFlag+cursorAt(1))
+}
+
+func TestRunReportsAMissedLoginOnItsOwnWithoutSavedTime(t *testing.T) {
+	t.Parallel()
+
+	started := time.Date(2026, time.June, 1, 12, 0, 0, 0, time.UTC)
+	h := newHarness(t, Settings{ServerName: "quiet.example.org"}, newFakeSender(0))
+	h.monitor.clock = func() time.Time { return started }
+	h.seedState(t, &state.State{Cursor: cursorAt(1)})
+	h.start(t, journalEpisode{lines: []string{
+		journalLine(t, cursorAt(2), started.Add(-time.Minute), passwordLogin("root", strangerAddress)),
+	}})
+
+	message := h.await(t)
+	if message.Title != "🔐 SSH Login: quiet.example.org" || !strings.Contains(message.Body, "User: root") {
+		t.Fatalf("expected the missed login to be reported on its own, got %q:\n%s", message.Title, message.Body)
+	}
+	h.expectSilence(t)
+}
+
+func TestRunKeepsTheDeliveryBackoffAcrossStreamRestarts(t *testing.T) {
+	t.Parallel()
+
+	cause := errors.New("stream dropped")
+	h := newHarness(t, Settings{ServerName: serverName}, newFakeSender(0))
+	h.monitor.retryBase = time.Hour
+	h.monitor.streamBase = 200 * time.Millisecond
+	h.sender.blocked.Store(true)
+	h.start(t,
+		journalEpisode{lines: []string{liveLogin(t, 1, "root", strangerAddress, "laptop")}, fail: cause},
+		journalEpisode{fail: cause},
+	)
+	h.awaitSessions(t, 3)
+
+	if got := h.sender.calls.Load(); got != 1 {
+		t.Fatalf("expected the failed delivery to wait for its backoff across stream restarts, got %d attempts", got)
+	}
+}
+
+func TestRunFollowsTheJournalWithoutPersisting(t *testing.T) {
+	t.Parallel()
+
+	var logs syncedBuffer
+	h := newHarness(t, Settings{ServerName: serverName}, newFakeSender(0))
+	h.monitor.path = ""
+	h.monitor.logger = capturingLogger(&logs)
+	h.start(t, journalEpisode{lines: []string{liveLogin(t, 2, "root", strangerAddress, "laptop")}})
+
+	if message := h.await(t); !strings.Contains(message.Body, "User: root") {
+		t.Fatalf("expected the login notification, got %q", message.Body)
+	}
+	h.expectSilence(t)
+	if text := logs.String(); strings.Contains(text, "state") {
+		t.Fatalf("expected nothing to be said about a state that is not kept, got %q", text)
+	}
 }

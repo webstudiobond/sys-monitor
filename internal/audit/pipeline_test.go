@@ -14,9 +14,151 @@ import (
 func TestPipelineStartsAtTheConfirmedPosition(t *testing.T) {
 	t.Parallel()
 
-	p := newPipeline(serverName, "c0", 0)
+	p := newPipeline(serverName, "c0", time.Time{}, 0)
 	if p.seen != "c0" || p.acked != "c0" || p.persisted != "c0" || len(p.queue) != 0 {
 		t.Fatalf("unexpected fresh pipeline: %+v", p)
+	}
+}
+
+func TestPipelineStartsFromTheSavedBoundary(t *testing.T) {
+	t.Parallel()
+
+	since := time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC)
+	p := newPipeline(serverName, "", since, 0)
+	if !p.since.Equal(since) || p.seen != "" || p.acked != "" {
+		t.Fatalf("expected the pipeline to read from the saved boundary, got %+v", p)
+	}
+}
+
+func TestPipelineResetCursorForgetsEveryStoredCursor(t *testing.T) {
+	t.Parallel()
+
+	p, base := resetPipeline()
+	if p.seen != "" || p.acked != "" || p.persisted != "" || !p.since.Equal(base.Add(time.Minute)) {
+		t.Fatalf("expected the cursor to be cleared in favour of the timestamp resume, got %+v", p)
+	}
+	if len(p.queue) != 2 || p.queue[0].cursor != "" || p.queue[1].cursor != "" || p.queue[1].backlog.latest[0].cursor != "" {
+		t.Fatalf("expected no queued report to carry the cleared cursor, got %+v", p.queue)
+	}
+
+	p.settle(time.Minute, base.Add(time.Hour))
+	for index, item := range p.queue {
+		if item.cursor != "" {
+			t.Fatalf("expected expanded report %d to stay without the cleared cursor, got %q", index, item.cursor)
+		}
+	}
+}
+
+func TestPipelineDeliveryAfterAResetConfirmsNoOldCursor(t *testing.T) {
+	t.Parallel()
+
+	p, base := resetPipeline()
+	p.settle(time.Minute, base.Add(time.Hour))
+	if _, err := p.deliver(t.Context(), newFakeSender(0), base.Add(time.Hour)); err != nil {
+		t.Fatalf("deliver: %v", err)
+	}
+	if p.acked != "" || p.queue != nil {
+		t.Fatalf("expected the delivery to confirm no cursor, got %q, %+v", p.acked, p.queue)
+	}
+
+	p.observe("c9", base.Add(2*time.Hour))
+	takeKeyLogin(p, "gamma", strangerAddress, base.Add(2*time.Hour), base.Add(2*time.Hour))
+	if _, err := p.deliver(t.Context(), newFakeSender(0), base.Add(2*time.Hour)); err != nil {
+		t.Fatalf("deliver the later login: %v", err)
+	}
+	if p.acked != "c9" {
+		t.Fatalf("expected a login read after the reset to confirm its own cursor, got %q", p.acked)
+	}
+}
+
+func TestPipelineDeliverKeepsTheCursorWhenTheHeadHasNone(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	p := newPipeline(serverName, "c0", time.Time{}, 0)
+	p.observe("c1", time.Time{})
+	takeKeyLogin(p, "kappa", officeAddress, now, now)
+	p.queue[0].cursor = ""
+
+	if _, err := p.deliver(t.Context(), newFakeSender(0), now); err != nil {
+		t.Fatalf("deliver: %v", err)
+	}
+	if p.acked != "c0" || p.queue != nil {
+		t.Fatalf("expected the confirmed cursor to stay, got %q, %+v", p.acked, p.queue)
+	}
+}
+
+func TestPipelineResumeAtStaysBehindWhatIsStillOwed(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC)
+	earlier := base.Add(-time.Hour)
+	later := base.Add(time.Hour)
+	tests := []struct {
+		since time.Time
+		want  time.Time
+		name  string
+		acked string
+		owed  []time.Time
+	}{
+		{name: "nothing owed behind a confirmed cursor", acked: "c0"},
+		{name: "first run owes nothing"},
+		{name: "first run owes a login", owed: []time.Time{base}, want: base},
+		{name: "owed login behind a confirmed cursor", acked: "c0", owed: []time.Time{base}, want: base},
+		{name: "timestamp resume without a confirmed cursor", since: earlier, want: earlier},
+		{name: "owed login older than the timestamp resume", since: later, owed: []time.Time{base}, want: base},
+		{name: "timestamp resume older than the owed login", since: earlier, owed: []time.Time{base}, want: earlier},
+		{name: "earliest owed login decides whatever the queue order", since: later, owed: []time.Time{later, base}, want: base},
+		{name: "owed login behind a login without a usable time", acked: "c0", owed: []time.Time{{}, base}, want: base},
+		{name: "owed login behind a login stamped before the epoch", acked: "c0", owed: []time.Time{time.Unix(-1, 0), base}, want: base},
+		{name: "only logins without a usable time owed behind a confirmed cursor", acked: "c0", owed: []time.Time{{}}},
+		{name: "timestamp resume behind a login without a usable time", since: earlier, owed: []time.Time{{}}, want: earlier},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			p := newPipeline(serverName, tc.acked, tc.since, 0)
+			for index, at := range tc.owed {
+				p.observe(cursorAt(index+1), at)
+				takeKeyLogin(p, "sigma", officeAddress, at, at)
+			}
+			got := p.resumeAt()
+			if tc.want.IsZero() {
+				if got != nil {
+					t.Fatalf("expected no resume time, got %v", got)
+				}
+				return
+			}
+			if got == nil || !got.Equal(tc.want) {
+				t.Fatalf("expected %v, got %v", tc.want, got)
+			}
+		})
+	}
+}
+
+func TestPipelineSettleEndsTheTimestampResume(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC)
+	since := base.Add(-time.Hour)
+	quiet := newPipeline(serverName, "", since, 0)
+	owed := newPipeline(serverName, "", since, 0)
+	owed.observe("c1", base)
+	deferKeyLogin(owed, "root", strangerAddress, base)
+	if got := owed.resumeAt(); got == nil || !got.Equal(since) {
+		t.Fatalf("expected the replay to hold its boundary until it ends, got %v", got)
+	}
+
+	quiet.settle(time.Minute, base.Add(time.Minute))
+	owed.settle(time.Minute, base.Add(time.Minute))
+
+	if !quiet.since.IsZero() || quiet.resumeAt() != nil {
+		t.Fatalf("expected an empty replay to leave no resume time behind, got since %v and %v", quiet.since, quiet.resumeAt())
+	}
+	if got := owed.resumeAt(); !owed.since.IsZero() || got == nil || !got.Equal(base) {
+		t.Fatalf("expected the replayed login to hold the resume time at its own time, got since %v and %v", owed.since, got)
 	}
 }
 
@@ -24,14 +166,14 @@ func TestPipelineSkip(t *testing.T) {
 	t.Parallel()
 
 	now := time.Now()
-	free := newPipeline(serverName, "c0", 0)
+	free := newPipeline(serverName, "c0", time.Time{}, 0)
 	free.observe("c1", time.Time{})
 	free.skip()
 	if free.acked != "c1" {
 		t.Fatalf("expected a free pipeline to confirm at once, got %q", free.acked)
 	}
 
-	busy := newPipeline(serverName, "c0", 0)
+	busy := newPipeline(serverName, "c0", time.Time{}, 0)
 	busy.observe("c1", time.Time{})
 	takeKeyLogin(busy, "alpha", officeAddress, now, now)
 	busy.observe("c2", time.Time{})
@@ -50,7 +192,7 @@ func TestPipelineCoalescesSkipsUnderBurst(t *testing.T) {
 	t.Parallel()
 
 	now := time.Now()
-	p := newPipeline(serverName, "c0", 0)
+	p := newPipeline(serverName, "c0", time.Time{}, 0)
 	p.observe("c1", time.Time{})
 	takeKeyLogin(p, "burst", officeAddress, now, now)
 	for index := 2; index <= 1001; index++ {
@@ -72,7 +214,7 @@ func TestPipelineDeliversInOrderAndStopsOnFailure(t *testing.T) {
 	t.Parallel()
 
 	now := time.Now()
-	p := newPipeline(serverName, "c0", 0)
+	p := newPipeline(serverName, "c0", time.Time{}, 0)
 	p.observe("c1", time.Time{})
 	takeKeyLogin(p, "alice", strangerAddress, now, now)
 	p.observe("c2", time.Time{})
@@ -103,7 +245,7 @@ func TestPipelineDeliverWaitsForBacklogDecision(t *testing.T) {
 	t.Parallel()
 
 	now := time.Now()
-	p := newPipeline(serverName, "c0", 0)
+	p := newPipeline(serverName, "c0", time.Time{}, 0)
 	p.observe("c1", time.Time{})
 	deferKeyLogin(p, "root", strangerAddress, now)
 	p.observe("c2", time.Time{})
@@ -119,7 +261,7 @@ func TestPipelineSettleReportsShortOutageOneByOne(t *testing.T) {
 	t.Parallel()
 
 	at := time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC)
-	p := newPipeline(serverName, "c0", 0)
+	p := newPipeline(serverName, "c0", time.Time{}, 0)
 	p.observe("c1", time.Time{})
 	deferKeyLogin(p, "deploy", officeAddress, at)
 	p.observe("c2", time.Time{})
@@ -147,7 +289,7 @@ func TestPipelineSettleSummarizesLongOutage(t *testing.T) {
 	t.Parallel()
 
 	at := time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC)
-	p := newPipeline(serverName, "c0", 0)
+	p := newPipeline(serverName, "c0", time.Time{}, 0)
 	for index := range individualLimit + 1 {
 		p.observe(cursorAt(index+2), time.Time{})
 		deferKeyLogin(p, "user"+strconv.Itoa(index), strangerAddress, at.Add(time.Duration(index)*time.Second))
@@ -173,7 +315,7 @@ func TestPipelineBoundsBacklogMemory(t *testing.T) {
 	t.Parallel()
 
 	firstAt := time.Date(2026, time.March, 4, 1, 2, 3, 0, time.UTC)
-	p := newPipeline(serverName, "c0", 0)
+	p := newPipeline(serverName, "c0", time.Time{}, 0)
 	total := individualLimit + 50
 	for index := range total {
 		p.observe(cursorAt(index+2), time.Time{})
@@ -205,7 +347,7 @@ func TestPipelineSettleSummarizesFewLoginsAfterLongOutage(t *testing.T) {
 	t.Parallel()
 
 	at := time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC)
-	p := newPipeline(serverName, "c0", 0)
+	p := newPipeline(serverName, "c0", time.Time{}, 0)
 	p.observe("c1", time.Time{})
 	deferKeyLogin(p, "deploy", officeAddress, at)
 	p.observe("c2", time.Time{})
@@ -225,7 +367,7 @@ func TestPipelineSettleSummarizesFewLoginsAfterLongOutage(t *testing.T) {
 func TestPipelineSettleIgnoresAnEmptyBacklog(t *testing.T) {
 	t.Parallel()
 
-	p := newPipeline(serverName, "c0", 0)
+	p := newPipeline(serverName, "c0", time.Time{}, 0)
 	p.observe("c1", time.Time{})
 	p.skip()
 
@@ -240,7 +382,7 @@ func TestPipelineFoldsOverflowBeyondQueueLimit(t *testing.T) {
 	t.Parallel()
 
 	baseAt := time.Date(2026, time.March, 4, 8, 0, 0, 0, time.UTC)
-	p := newPipeline("edge.example.com", "c0", 0)
+	p := newPipeline("edge.example.com", "c0", time.Time{}, 0)
 	overflowCount := 25
 	total := queueLimit + overflowCount
 	for index := range total {
@@ -284,7 +426,7 @@ func TestPipelineTakeHonoursRepeatWindow(t *testing.T) {
 	t.Parallel()
 
 	now := time.Now()
-	p := newPipeline(serverName, "c0", time.Hour)
+	p := newPipeline(serverName, "c0", time.Time{}, time.Hour)
 	p.observe("c1", time.Time{})
 	takeKeyLogin(p, "deploy", officeAddress, now, now)
 	if _, err := p.deliver(t.Context(), newFakeSender(0), now); err != nil {
@@ -316,7 +458,7 @@ func TestPipelineDeferLoginHonoursRepeatWindow(t *testing.T) {
 	t.Parallel()
 
 	now := time.Now()
-	p := newPipeline(serverName, "c0", time.Hour)
+	p := newPipeline(serverName, "c0", time.Time{}, time.Hour)
 	p.observe("c1", time.Time{})
 	takeKeyLogin(p, "deploy", officeAddress, now, now)
 	if _, err := p.deliver(t.Context(), newFakeSender(0), now); err != nil {
@@ -340,7 +482,7 @@ func TestPipelineDeliverSuppressesQueuedRepeats(t *testing.T) {
 	t.Parallel()
 
 	now := time.Now()
-	p := newPipeline(serverName, "c0", time.Hour)
+	p := newPipeline(serverName, "c0", time.Time{}, time.Hour)
 	p.observe("c1", time.Time{})
 	takeKeyLogin(p, "repeat-user", officeAddress, now, now)
 	p.observe("c2", time.Time{})
@@ -358,7 +500,7 @@ func TestPipelineDeliverSuppressesQueuedRepeats(t *testing.T) {
 		t.Fatalf("expected exactly one repeat-user and one other-user alert, got %+v", got)
 	}
 
-	backlogPipe := newPipeline(serverName, "c0", time.Hour)
+	backlogPipe := newPipeline(serverName, "c0", time.Time{}, time.Hour)
 	backlogPipe.observe("c1", time.Time{})
 	deferKeyLogin(backlogPipe, "burst-user", officeAddress, now)
 	backlogPipe.observe("c2", time.Time{})
@@ -379,7 +521,7 @@ func TestPipelineRecentCacheBoundsSizeAndEvictsOldest(t *testing.T) {
 	t.Parallel()
 
 	now := time.Now()
-	p := newPipeline(serverName, "c0", time.Hour)
+	p := newPipeline(serverName, "c0", time.Time{}, time.Hour)
 	for index := range recentLimit + 10 {
 		p.recent.remember("id-"+strconv.Itoa(index), now.Add(time.Duration(index)*time.Millisecond))
 	}
@@ -458,7 +600,7 @@ func TestPipelinePreservesMessageIDAcrossRetries(t *testing.T) {
 	t.Parallel()
 
 	now := time.Now()
-	p := newPipeline("pipe.example.org", "c0", 0)
+	p := newPipeline("pipe.example.org", "c0", time.Time{}, 0)
 	p.observe("c1", time.Time{})
 	takeKeyLogin(p, "deploy", officeAddress, now, now)
 	p.observe("c2", time.Time{})
@@ -486,7 +628,7 @@ func TestPipelineOverflowUpdatesIDOnlyWhenBatchChanges(t *testing.T) {
 	t.Parallel()
 
 	now := time.Now()
-	p := newPipeline("overflow.example.net", "c0", 0)
+	p := newPipeline("overflow.example.net", "c0", time.Time{}, 0)
 	for index := range queueLimit + 1 {
 		p.observe(cursorAt(index+1), time.Time{})
 		takeKeyLogin(p, "acct"+strconv.Itoa(index), officeAddress, now.Add(time.Duration(index)*time.Second), now)

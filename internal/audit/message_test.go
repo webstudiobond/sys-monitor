@@ -32,6 +32,17 @@ func TestLoginMessage(t *testing.T) {
 			line: passwordLogin("bob", backupAddress),
 			want: "Alert Time: 2026-03-04 05:07:07\n\nUser: bob\nIP Address: 198.51.100.7\nLogin Time: 2026-03-04 05:06:07\nAuth: password",
 		},
+		{
+			name: "certificate",
+			line: certificateLogin("dana", "ED25519-CERT", "ED25519", "ops laptop", "1"),
+			want: "Alert Time: 2026-03-04 05:07:07\n\nUser: dana\nIP Address: 203.0.113.9\nLogin Time: 2026-03-04 05:06:07\nAuth: publickey ED25519-CERT " +
+				fakeFingerprint("dana") + " ID ops laptop (serial 1) CA ED25519 " + fakeFingerprint("authority"),
+		},
+		{
+			name: "control characters in the login fields",
+			line: "Accepted password for \x1b[31meve\u202e from 198.51.100.7 port 1 ssh2",
+			want: "Alert Time: 2026-03-04 05:07:07\n\nUser: \\x1b[31meve\\u202e\nIP Address: 198.51.100.7\nLogin Time: 2026-03-04 05:06:07\nAuth: password",
+		},
 	}
 
 	for _, tc := range tests {
@@ -120,10 +131,28 @@ func TestOverflowMessage(t *testing.T) {
 func TestStreamMessage(t *testing.T) {
 	t.Parallel()
 
-	message := streamMessage(serverName, 5, errors.New("journal is sealed"), alertFixture)
-	want := "Alert Time: 2026-03-04 05:06:07\n\nThe SSH journal stream failed 5 times in a row and keeps retrying with a growing delay.\nLast error: journal is sealed\nLogins are not reported until the stream recovers."
-	if message.Title != "⚠ SSH Monitor: srv" || message.Body != want {
-		t.Fatalf("unexpected message %q:\n%s", message.Title, message.Body)
+	tests := []struct {
+		name   string
+		cause  error
+		reason string
+	}{
+		{name: "cause", cause: errors.New("journal is sealed"), reason: "journal is sealed"},
+		{name: "no cause", reason: "<nil>"},
+		{name: "control characters in the cause", cause: errors.New("journal \x1b[31msealed\u202e"), reason: `journal \x1b[31msealed\u202e`},
+		{name: "oversized cause", cause: errors.New(strings.Repeat("e", 4096)), reason: strings.Repeat("e", maxCauseBytes)},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			message := streamMessage(serverName, 5, tc.cause, alertFixture)
+			want := "Alert Time: 2026-03-04 05:06:07\n\nThe SSH journal stream failed 5 times in a row and keeps retrying with a growing delay.\nLast error: " +
+				tc.reason + "\nLogins are not reported until the stream recovers."
+			if message.Title != "⚠ SSH Monitor: srv" || message.Body != want {
+				t.Fatalf("unexpected message %q:\n%s", message.Title, message.Body)
+			}
+		})
 	}
 }
 

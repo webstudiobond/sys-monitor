@@ -6,9 +6,13 @@ import (
 	"time"
 
 	"github.com/webstudiobond/sys-monitor/internal/notify"
+	"github.com/webstudiobond/sys-monitor/internal/printable"
 )
 
-const summaryListLimit = 20
+const (
+	summaryListLimit = 20
+	maxCauseBytes    = 512
+)
 
 func loginMessage(server string, current *login, at, alertAt time.Time) notify.Message {
 	return notify.Message{
@@ -60,11 +64,15 @@ func monitorAlertTitle(server string) string {
 }
 
 func streamMessage(server string, failures int, cause error, alertAt time.Time) notify.Message {
+	reason := "<nil>"
+	if cause != nil {
+		reason = printable.Clip(cause.Error(), maxCauseBytes)
+	}
 	return notify.Message{
 		Category: notify.CategoryAudit,
 		Title:    monitorAlertTitle(server),
-		Body: fmt.Sprintf("Alert Time: %s\n\nThe SSH journal stream failed %d times in a row and keeps retrying with a growing delay.\nLast error: %v\nLogins are not reported until the stream recovers.",
-			alertAt.Format(time.DateTime), failures, cause),
+		Body: fmt.Sprintf("Alert Time: %s\n\nThe SSH journal stream failed %d times in a row and keeps retrying with a growing delay.\nLast error: %s\nLogins are not reported until the stream recovers.",
+			alertAt.Format(time.DateTime), failures, reason),
 	}
 }
 

@@ -48,18 +48,20 @@ type PendingRebootState struct {
 }
 
 // State is the durable position of monitors: Cursor points at the last fully handled SSH journal
-// entry, KernelCursor at the last fully handled kernel journal entry, SavedAt records when the
-// daemon last wrote state, FailedUnits tracks reported failure keys for watched units across
-// restarts, ReadOnlyMounts lists the mounts whose read-only state was reported and that have not
-// turned writable again, BootID names the last boot whose change was reported, StoppedAt records a
-// clean daemon stop that no later start has cleared, and RebootRequired tracks the last pending
-// reboot alert for the running boot.
+// entry, AuditResumeAt is where the SSH journal is read from while Cursor is empty or proves
+// unusable and logins are still owed, KernelCursor at the last fully handled kernel journal entry,
+// SavedAt records when the daemon last wrote state, FailedUnits tracks reported failure keys for
+// watched units across restarts, ReadOnlyMounts lists the mounts whose read-only state was reported
+// and that have not turned writable again, BootID names the last boot whose change was reported,
+// StoppedAt records a clean daemon stop that no later start has cleared, and RebootRequired tracks
+// the last pending reboot alert for the running boot.
 type State struct {
 	SavedAt        time.Time           `json:"saved_at"`
 	FailedUnits    map[string]string   `json:"failed_units,omitempty"`
 	StoppedAt      *time.Time          `json:"stopped_at,omitempty"`
 	RebootRequired *PendingRebootState `json:"reboot_required,omitempty"`
 	Cursor         string              `json:"cursor"`
+	AuditResumeAt  *time.Time          `json:"audit_resume_at,omitempty"`
 	KernelCursor   string              `json:"kernel_cursor,omitempty"`
 	BootID         string              `json:"boot_id,omitempty"`
 	ReadOnlyMounts []string            `json:"readonly_mounts,omitempty"`

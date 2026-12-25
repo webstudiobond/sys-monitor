@@ -18,6 +18,8 @@ import (
 
 var stoppedFixture = time.Date(2026, time.March, 4, 5, 5, 0, 0, time.UTC)
 
+var resumeFixture = time.Date(2026, time.March, 4, 5, 5, 30, 0, time.UTC)
+
 var pendingFixture = PendingRebootState{
 	ReportedAt: time.Date(2026, time.March, 4, 5, 4, 0, 0, time.UTC),
 	BootID:     "11111111-2222-4333-8444-555555555555",
@@ -32,13 +34,15 @@ var savedFixture = State{
 	SavedAt:        time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC),
 	StoppedAt:      &stoppedFixture,
 	RebootRequired: &pendingFixture,
+	AuditResumeAt:  &resumeFixture,
 	FailedUnits:    map[string]string{"bro-full.service": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
 	ReadOnlyMounts: []string{"/", "/srv/data"},
 }
 
 func isZeroState(current *State) bool {
 	return current.Cursor == "" && current.KernelCursor == "" && current.BootID == "" && current.StoppedAt == nil &&
-		current.RebootRequired == nil && current.SavedAt.IsZero() && len(current.FailedUnits) == 0 && len(current.ReadOnlyMounts) == 0
+		current.RebootRequired == nil && current.AuditResumeAt == nil && current.SavedAt.IsZero() &&
+		len(current.FailedUnits) == 0 && len(current.ReadOnlyMounts) == 0
 }
 
 func TestLoadYieldsFreshStateWithoutFile(t *testing.T) {
@@ -63,6 +67,7 @@ func TestSaveThenLoadRoundTrip(t *testing.T) {
 		current.KernelCursor != savedFixture.KernelCursor || current.BootID != savedFixture.BootID ||
 		current.StoppedAt == nil || !current.StoppedAt.Equal(*savedFixture.StoppedAt) ||
 		current.RebootRequired == nil || *current.RebootRequired != *savedFixture.RebootRequired ||
+		current.AuditResumeAt == nil || !current.AuditResumeAt.Equal(*savedFixture.AuditResumeAt) ||
 		!maps.Equal(current.FailedUnits, savedFixture.FailedUnits) ||
 		!slices.Equal(current.ReadOnlyMounts, savedFixture.ReadOnlyMounts) {
 		t.Fatalf("expected %+v, got %+v, %v", savedFixture, current, err)
@@ -114,6 +119,28 @@ func TestSaveOmitsUnsetBootRecords(t *testing.T) {
 	}
 	if text := string(data); strings.Contains(text, "boot_id") || strings.Contains(text, "stopped_at") || strings.Contains(text, "reboot_required") {
 		t.Fatalf("expected unset boot records to stay out of the state, got %s", text)
+	}
+}
+
+func TestSaveOmitsAnUnsetAuditResume(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := Save(path, &State{Cursor: "s=9", SavedAt: savedFixture.SavedAt}); err != nil {
+		t.Fatalf("save state: %v", err)
+	}
+
+	data, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		t.Fatalf("read state: %v", err)
+	}
+	if text := string(data); strings.Contains(text, "audit_resume_at") {
+		t.Fatalf("expected an unset resume time to stay out of the state, got %s", text)
+	}
+
+	current, err := Load(path)
+	if err != nil || current.AuditResumeAt != nil || current.Cursor != "s=9" {
+		t.Fatalf("expected a state without a resume time, got %+v, %v", current, err)
 	}
 }
 
@@ -613,6 +640,35 @@ func TestUpdatePreservesAndClearsPendingReboot(t *testing.T) {
 	cleared, err := Load(path)
 	if err != nil || cleared.RebootRequired != nil {
 		t.Fatalf("expected RebootRequired to be cleared, got %+v, %v", cleared.RebootRequired, err)
+	}
+}
+
+func TestUpdatePreservesAndClearsAuditResume(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := Update(path, func(current *State) {
+		current.AuditResumeAt = &resumeFixture
+	}); err != nil {
+		t.Fatalf("set resume time: %v", err)
+	}
+	if err := Update(path, func(current *State) {
+		current.KernelCursor = "s=kernel"
+	}); err != nil {
+		t.Fatalf("update kernel cursor: %v", err)
+	}
+	loaded, err := Load(path)
+	if err != nil || loaded.AuditResumeAt == nil || !loaded.AuditResumeAt.Equal(resumeFixture) {
+		t.Fatalf("expected AuditResumeAt to be preserved, got %v, %v", loaded.AuditResumeAt, err)
+	}
+	if clearErr := Update(path, func(current *State) {
+		current.AuditResumeAt = nil
+	}); clearErr != nil {
+		t.Fatalf("clear resume time: %v", clearErr)
+	}
+	cleared, err := Load(path)
+	if err != nil || cleared.AuditResumeAt != nil {
+		t.Fatalf("expected AuditResumeAt to be cleared, got %v, %v", cleared.AuditResumeAt, err)
 	}
 }
 

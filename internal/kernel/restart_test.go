@@ -106,9 +106,16 @@ func TestRunStartsANewOutageCountAfterAStableSession(t *testing.T) {
 func TestRunStopsWhileWaitingToRestart(t *testing.T) {
 	t.Parallel()
 
+	var logs syncedBuffer
 	h := newHarness(t, newFakeSender(0))
+	h.monitor.streamBase = time.Hour
+	h.monitor.logger = capturingLogger(&logs)
 	h.start(t, episode{fail: errors.New("journal is sealed")})
-	h.awaitSessions(t, 2)
+	awaitLogged(t, &logs, "kernel journal stream ended, restarting")
 
 	h.stop(t)
+
+	if got := len(h.journal.invocations()); got != 1 {
+		t.Fatalf("expected the monitor to wait before it restarts the stream, got %d sessions", got)
+	}
 }

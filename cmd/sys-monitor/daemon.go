@@ -225,6 +225,7 @@ func runDaemon(ctx context.Context, env *environment) error {
 	modeMonitor := env.newModes(disk, settings.ServerName, env.statePath)
 	auditMonitor := env.newAudit(env.runner, dispatcher, audit.Settings{
 		ServerName:   settings.ServerName,
+		StatePath:    env.statePath,
 		Whitelist:    settings.Audit.Whitelist,
 		RepeatWindow: settings.Audit.RepeatWindow,
 	})

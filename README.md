@@ -43,6 +43,7 @@ The `ntp` monitor is disabled by default (`ntp.enabled: false`). It reads `NTPSy
 - The daemon receives its config via `LoadCredential=` and never accesses `/etc/sys-monitor` directly. Every load reads through `os.Root` with `O_NOFOLLOW`, verifies `root:root` ownership, mode `0400` (`0440` via `LoadCredential=`), and `dev`/`ino` stability against TOCTOU, and caps the file at 64 KiB. Unknown JSON keys are rejected.
 - Channel endpoints require HTTPS with TLS 1.3 and refuse redirects. Plain HTTP is allowed for loopback only, or anywhere with `allow_insecure_http`.
 - Tokens are redacted from errors before they reach the log. Message bodies are HTML-escaped for Telegram and Matrix. Non-printable bytes in process names, kernel messages, and journal excerpts are escaped; excerpts are capped at 10 lines and 1.5 KB. Kernel messages quoted in `storage` alerts are escaped and cut to 240 bytes, and a device name is read from `/sys/block` only for `dm-<number>` devices.
+- SSH logins are read only from journal records that root (`_UID=0`) wrote on behalf of the SSH service unit (`ssh.service` or `sshd.service`), so a session of any other user cannot forge an alert.
 - The systemd watchdog is pinged only while the load, SSH, and kernel journal monitors are progressing; the kernel journal monitor is required while OOM or storage monitoring is on, so systemd restarts a stalled daemon.
 - State (journal cursors, heartbeat, reported failures, reported read-only mounts, boot ID, pending reboot marker) is capped at 64 KiB, written atomically, and survives restarts.
 

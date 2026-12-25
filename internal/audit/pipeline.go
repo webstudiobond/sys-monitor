@@ -42,7 +42,14 @@ func (b *loginBatch) add(item *missedLogin) {
 	b.latest[len(b.latest)-1] = item
 }
 
+func (b *loginBatch) forgetCursors() {
+	for _, item := range b.latest {
+		item.cursor = ""
+	}
+}
+
 type staged struct {
+	at       time.Time
 	message  *notify.Message
 	backlog  *loginBatch
 	overflow *loginBatch
@@ -62,19 +69,22 @@ type pipeline struct {
 	seen      string
 	acked     string
 	persisted string
+	since     time.Time
+	retryAt   time.Time
 	queue     []staged
 	seenAt    time.Time
 	recent    recentCache
 	attempts  int
 }
 
-func newPipeline(server, acked string, repeat time.Duration) *pipeline {
+func newPipeline(server, acked string, since time.Time, repeat time.Duration) *pipeline {
 	return &pipeline{
 		recent:    newRecentCache(repeat, recentLimit),
 		server:    server,
 		seen:      acked,
 		acked:     acked,
 		persisted: acked,
+		since:     since,
 	}
 }
 
@@ -84,15 +94,40 @@ func sendRetryDelay(base time.Duration, attempts int) time.Duration {
 
 func (p *pipeline) observe(cursor string, at time.Time) {
 	p.seen = cursor
-	if !at.IsZero() && at.Unix() >= 0 {
+	if usable(at) {
 		p.seenAt = at
 	}
 }
 
-func (p *pipeline) resetCursor() {
-	p.seen = ""
-	p.acked = ""
-	p.persisted = ""
+func (p *pipeline) resetCursor(since time.Time) {
+	p.seen, p.acked, p.persisted, p.since = "", "", "", since
+	for index := range p.queue {
+		p.queue[index].cursor = ""
+		if batch := p.queue[index].backlog; batch != nil {
+			batch.forgetCursors()
+		}
+	}
+}
+
+func (p *pipeline) oldest() time.Time {
+	var oldest time.Time
+	for index := range p.queue {
+		if at := p.queue[index].at; usable(at) && (oldest.IsZero() || at.Before(oldest)) {
+			oldest = at
+		}
+	}
+	return oldest
+}
+
+func (p *pipeline) resumeAt() *time.Time {
+	at := p.oldest()
+	if p.acked == "" && !p.since.IsZero() && (at.IsZero() || p.since.Before(at)) {
+		at = p.since
+	}
+	if at.IsZero() {
+		return nil
+	}
+	return &at
 }
 
 func (p *pipeline) skip() {
@@ -115,7 +150,7 @@ func (p *pipeline) takeLogin(detected *login, at, now time.Time) {
 	}
 	message := loginMessage(p.server, detected, at, now)
 	message.ID = rand.Text()
-	p.queue = append(p.queue, staged{message: &message, identity: identity, cursor: p.seen})
+	p.queue = append(p.queue, staged{message: &message, identity: identity, cursor: p.seen, at: at})
 }
 
 func (p *pipeline) tailIsOverflow() bool {
@@ -131,7 +166,7 @@ func (p *pipeline) foldOverflow(item *missedLogin) {
 	}
 	batch := &loginBatch{}
 	batch.add(item)
-	p.queue = append(p.queue, staged{overflow: batch, cursor: p.seen})
+	p.queue = append(p.queue, staged{overflow: batch, cursor: p.seen, at: item.at})
 }
 
 func (p *pipeline) deferLogin(item *missedLogin, now time.Time) {
@@ -148,13 +183,13 @@ func (p *pipeline) deferLogin(item *missedLogin, now time.Time) {
 	}
 	batch := &loginBatch{}
 	batch.add(item)
-	p.queue = append(p.queue, staged{backlog: batch, cursor: p.seen})
+	p.queue = append(p.queue, staged{backlog: batch, cursor: p.seen, at: item.at})
 }
 
 func (p *pipeline) deliver(ctx context.Context, notifier notify.Notifier, now time.Time) (bool, error) {
 	delivered := false
 	for len(p.queue) > 0 && p.queue[0].backlog == nil {
-		head := p.queue[0]
+		head := &p.queue[0]
 		message, sendable := p.messageFor(head, now)
 		if sendable {
 			if err := notifier.Send(ctx, message); err != nil {
@@ -165,13 +200,16 @@ func (p *pipeline) deliver(ctx context.Context, notifier notify.Notifier, now ti
 			p.recent.remember(head.identity, now)
 			delivered = true
 		}
+		confirmed := head.cursor
 		p.popFront()
-		p.acked = head.cursor
+		if confirmed != "" {
+			p.acked = confirmed
+		}
 	}
 	return delivered, nil
 }
 
-func (p *pipeline) messageFor(head staged, now time.Time) (notify.Message, bool) {
+func (p *pipeline) messageFor(head *staged, now time.Time) (notify.Message, bool) {
 	if head.overflow != nil {
 		msg := overflowMessage(p.server, head.overflow, now)
 		msg.ID = head.overflow.id + "_" + strconv.Itoa(head.overflow.total)
@@ -192,6 +230,7 @@ func (p *pipeline) popFront() {
 }
 
 func (p *pipeline) settle(downtime time.Duration, now time.Time) {
+	p.since = time.Time{}
 	index := slices.IndexFunc(p.queue, func(item staged) bool {
 		return item.backlog != nil
 	})
@@ -205,7 +244,7 @@ func (p *pipeline) settle(downtime time.Duration, now time.Time) {
 		for _, item := range batch.latest {
 			message := loginMessage(p.server, item.current, item.at, now)
 			message.ID = rand.Text()
-			expanded = append(expanded, staged{message: &message, identity: item.identity, cursor: item.cursor})
+			expanded = append(expanded, staged{message: &message, identity: item.identity, cursor: item.cursor, at: item.at})
 		}
 		expanded[len(expanded)-1].cursor = entry.cursor
 		p.queue = slices.Replace(p.queue, index, index+1, expanded...)
@@ -213,7 +252,7 @@ func (p *pipeline) settle(downtime time.Duration, now time.Time) {
 	}
 	message := summaryMessage(p.server, downtime, batch, now)
 	message.ID = rand.Text()
-	p.queue[index] = staged{message: &message, cursor: entry.cursor}
+	p.queue[index] = staged{message: &message, cursor: entry.cursor, at: entry.at}
 }
 
 func (p *pipeline) repeatable(identity string, now time.Time) bool {

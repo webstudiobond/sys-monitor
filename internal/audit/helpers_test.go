@@ -58,6 +58,11 @@ func passwordLogin(user, host string) string {
 	return "Accepted password for " + user + " from " + host + " port 40000 ssh2"
 }
 
+func certificateLogin(user, keyType, caType, keyID, serial string) string {
+	return "Accepted publickey for " + user + " from " + strangerAddress + " port 40000 ssh2: " + keyType + " " +
+		fakeFingerprint(user) + " ID " + keyID + " (serial " + serial + ") CA " + caType + " " + fakeFingerprint("authority")
+}
+
 func cursorAt(index int) string {
 	return "s=fixture;i=" + strconv.Itoa(index)
 }
@@ -143,6 +148,7 @@ func (j *fakeJournal) invocations() []string {
 type fakeSender struct {
 	sent     chan notify.Message
 	failures int
+	blocked  atomic.Bool
 	calls    atomic.Int32
 }
 
@@ -158,6 +164,9 @@ func (s *fakeSender) Send(_ context.Context, message notify.Message) error {
 	s.calls.Add(1)
 	if s.failures > 0 {
 		s.failures--
+		return errChannelDown
+	}
+	if s.blocked.Load() {
 		return errChannelDown
 	}
 	s.sent <- message
@@ -178,13 +187,14 @@ func newHarness(t *testing.T, settings Settings, sender *fakeSender) *harness {
 	t.Helper()
 
 	path := filepath.Join(t.TempDir(), "state.json")
+	settings.StatePath = path
 	current := &harness{
 		journal: &fakeJournal{},
 		sender:  sender,
 		done:    make(chan struct{}),
 		path:    path,
 	}
-	current.monitor = newMonitor(current.journal, sender, settings, path)
+	current.monitor = NewMonitor(current.journal, sender, settings)
 	current.monitor.tick = 5 * time.Millisecond
 	current.monitor.heartbeat = 30 * time.Millisecond
 	current.monitor.grace = 500 * time.Millisecond
@@ -263,18 +273,33 @@ func (h *harness) expectSilence(t *testing.T) {
 	}
 }
 
-func (h *harness) awaitCursor(t *testing.T, want string) {
+func (h *harness) awaitState(t *testing.T, ready func(state.State) bool) state.State {
 	t.Helper()
 
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		current, err := state.Load(h.path)
-		if err == nil && current.Cursor == want {
-			return
+		if err == nil && ready(current) {
+			return current
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatalf("timed out waiting for the confirmed position %q", want)
+	t.Fatalf("timed out waiting for the saved state")
+	return state.State{}
+}
+
+func (h *harness) awaitCursor(t *testing.T, want string) {
+	t.Helper()
+
+	h.awaitState(t, func(current state.State) bool { return current.Cursor == want })
+}
+
+func (h *harness) seedState(t *testing.T, saved *state.State) {
+	t.Helper()
+
+	if err := state.Save(h.path, saved); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
 }
 
 func (h *harness) awaitSessions(t *testing.T, want int) {
@@ -300,6 +325,18 @@ func (h *harness) assertInvocation(t *testing.T, index int, want ...string) {
 	for _, fragment := range want {
 		if !strings.Contains(invocations[index], fragment) {
 			t.Fatalf("expected session %d to contain %q, got %q", index, fragment, invocations[index])
+		}
+	}
+}
+
+func (h *harness) assertMatchesRootOnly(t *testing.T) {
+	t.Helper()
+
+	h.assertInvocation(t, 0, sshUnitMatch, sshdUnitMatch, rootMatch)
+	invocation := h.journal.invocations()[0]
+	for _, clientField := range []string{"_COMM=", "SYSLOG_IDENTIFIER=", "_EXE="} {
+		if strings.Contains(invocation, clientField) {
+			t.Fatalf("expected no client-controlled field to filter the journal, got %q", invocation)
 		}
 	}
 }
@@ -365,6 +402,19 @@ func takeKeyLogin(p *pipeline, user, host string, at, now time.Time) {
 func deferKeyLogin(p *pipeline, user, host string, at time.Time) {
 	current, _ := parseLogin(keyLogin(user, host, user))
 	p.deferLogin(&missedLogin{current: &current, at: at, identity: current.identity()}, time.Now())
+}
+
+func resetPipeline() (*pipeline, time.Time) {
+	base := time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC)
+	p := newPipeline(serverName, "c-bad", time.Time{}, 0)
+	p.observe("c1", base)
+	takeKeyLogin(p, "delta", officeAddress, base, base)
+	p.observe("c2", base.Add(time.Second))
+	deferKeyLogin(p, "omega", backupAddress, base.Add(time.Second))
+	p.observe("c3", base.Add(2*time.Second))
+	p.skip()
+	p.resetCursor(base.Add(time.Minute))
+	return p, base
 }
 
 func containsAll(text string, fragments ...string) bool {

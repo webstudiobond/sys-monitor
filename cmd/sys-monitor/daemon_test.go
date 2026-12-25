@@ -208,7 +208,7 @@ func TestRunDaemonStartsBothMonitorsAndNotifiesSystemd(t *testing.T) {
 		t.Fatal("expected the audit monitor to start")
 	}
 
-	if rig.audit.settings.ServerName != testServerName || rig.audit.notifier == nil {
+	if rig.audit.settings.ServerName != testServerName || rig.audit.settings.StatePath != rig.env.statePath || rig.audit.notifier == nil {
 		t.Fatalf("unexpected audit monitor wiring: %+v", rig.audit)
 	}
 	if len(rig.audit.settings.Whitelist) != 1 || rig.audit.settings.RepeatWindow != 10*time.Minute {
