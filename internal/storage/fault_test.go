@@ -104,7 +104,7 @@ func TestAddCountsDevicesBeyondTheLimitTogether(t *testing.T) {
 
 	sink := &Sink{faults: map[faultKey]*fault{}, gap: testCooldown}
 	for index := range maxFaults + 2 {
-		sink.add(faultEvent{class: classBlock, device: "sd" + strconv.Itoa(index), text: blockErrorAt(1, 1)}, startedAt, false)
+		sink.add(faultEvent{class: classBlock, device: "sd" + strconv.Itoa(index), text: blockErrorAt(1, 1)}, startedAt, startedAt, false)
 	}
 
 	if len(sink.faults) != maxFaults {
@@ -123,16 +123,16 @@ func TestAddMarksTheSinkAsReplayingForMissedErrors(t *testing.T) {
 	device := blockDeviceAt(26)
 	key := faultKey{device: device, class: classBlock}
 	sink := &Sink{faults: map[faultKey]*fault{}}
-	sink.add(faultEvent{class: classBlock, device: device, text: blockErrorAt(1, 1), name: mapperNameAt(0)}, startedAt, false)
+	sink.add(faultEvent{class: classBlock, device: device, text: blockErrorAt(1, 1), name: mapperNameAt(0)}, startedAt, startedAt, false)
 	if sink.replaying {
 		t.Fatal("expected a live error to leave the replay closed")
 	}
 
 	missedAt := startedAt.Add(-time.Hour)
-	sink.add(faultEvent{class: classBlock, device: device, text: blockErrorAt(1, 2), name: mapperNameAt(9)}, missedAt, true)
+	sink.add(faultEvent{class: classBlock, device: device, text: blockErrorAt(1, 2), name: mapperNameAt(9)}, missedAt, startedAt, true)
 	current := sink.faults[key]
 	if !sink.replaying || current == nil || current.total != 2 || current.unreported != 2 || !current.lastAt.Equal(missedAt) ||
-		current.firstName != mapperNameAt(0) || current.latestName != mapperNameAt(9) {
+		!current.seenAt.Equal(startedAt) || current.firstName != mapperNameAt(0) || current.latestName != mapperNameAt(9) {
 		t.Fatalf("expected a replayed error to open the replay and join the fault of its device, got %+v, %t", current, sink.replaying)
 	}
 }

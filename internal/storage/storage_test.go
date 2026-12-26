@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/webstudiobond/sys-monitor/internal/kernel"
 )
 
 func TestNewSinkKeepsItsSettings(t *testing.T) {
@@ -485,5 +487,39 @@ func TestEventTime(t *testing.T) {
 				t.Fatalf("expected %s, got %s", tc.want, got)
 			}
 		})
+	}
+}
+
+func TestObserveStaleRecordTimestampDoesNotExpireActiveEpisode(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t)
+	ctx := t.Context()
+	r.live(ctx, blockErrorAt(1, 1))
+	r.reportBurst(ctx)
+
+	r.advance(10 * time.Minute)
+	staleAt := r.now().Add(-2 * testCooldown)
+	r.sink.Observe(ctx, kernel.Record{At: staleAt, Message: blockErrorAt(1, 2)})
+
+	r.advance(20 * time.Minute)
+	r.tick(ctx)
+	if len(r.sender.messages()) != 1 || len(r.sink.faults) != 1 {
+		t.Fatalf("expected stale record timestamp to keep episode open, got %d reports and %+v", len(r.sender.messages()), r.sink.faults)
+	}
+
+	r.advance(30 * time.Minute)
+	r.tick(ctx)
+	messages := r.sender.messages()
+	if len(messages) != 2 || len(r.sink.faults) != 1 {
+		t.Fatalf("expected scheduled summary instead of premature close, got %d reports and %+v", len(messages), r.sink.faults)
+	}
+	assertMessage(t, messages[1], errorsTitle+serverName,
+		"Time: 2026-12-20 00:40:28\n\nBlock I/O — sdb: 1 message since the last report, 2 in total, the last one at 2026-12-19 21:50:28\n  "+blockErrorAt(1, 2))
+
+	r.advance(10 * time.Minute)
+	r.tick(ctx)
+	if len(r.sender.messages()) != 2 || len(r.sink.faults) != 0 {
+		t.Fatalf("expected episode to close silently after quiet time, got %d reports and %+v", len(r.sender.messages()), r.sink.faults)
 	}
 }

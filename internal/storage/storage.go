@@ -76,11 +76,11 @@ func (s *Sink) Observe(ctx context.Context, record kernel.Record) {
 	now := s.clock()
 	event.name = s.volumeName(event.device, now)
 	if record.Missed {
-		s.add(event, eventTime(record.At, now), true)
+		s.add(event, eventTime(record.At, now), now, true)
 		return
 	}
 	s.advance(ctx, now)
-	current := s.add(event, eventTime(record.At, now), false)
+	current := s.add(event, eventTime(record.At, now), now, false)
 	if !current.next.IsZero() {
 		return
 	}
@@ -103,7 +103,7 @@ func (s *Sink) Settle(ctx context.Context, downtime time.Duration, now time.Time
 	faults := s.fresh()
 	s.enqueue(faults, replayReport, downtime, now)
 	for _, current := range faults {
-		current.lastAt = now
+		current.seenAt = now
 	}
 	s.markReported(faults, now, false)
 	s.deliver(ctx, now)

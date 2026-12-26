@@ -240,6 +240,9 @@ func TestUndeliveredReportsNeverOutgrowTheQueue(t *testing.T) {
 	if len(messages) != maxQueuedReports {
 		t.Fatalf("expected the %d kept reports to be delivered, got %d", maxQueuedReports, len(messages))
 	}
+	if r.sink.queue != nil || cap(r.sink.queue) != 0 {
+		t.Fatalf("expected drained queue backing array to be released, got len=%d cap=%d", len(r.sink.queue), cap(r.sink.queue))
+	}
 	if !strings.Contains(messages[0].Body, "1 message, 23:40:00 - 23:40:00") {
 		t.Fatalf("expected the first report of the outage to be kept, got %q", messages[0].Body)
 	}

@@ -25,6 +25,7 @@ type fault struct {
 	lastAt     time.Time
 	latest     string
 	next       time.Time
+	seenAt     time.Time
 	device     string
 	firstName  string
 	latestName string
@@ -34,7 +35,7 @@ type fault struct {
 	class      errorClass
 }
 
-func (s *Sink) add(event faultEvent, at time.Time, missed bool) *fault {
+func (s *Sink) add(event faultEvent, at, now time.Time, missed bool) *fault {
 	key := faultKey{device: event.device, class: event.class}
 	if _, known := s.faults[key]; !known && len(s.faults) >= maxFaults-1 {
 		key = overflowKey
@@ -55,6 +56,7 @@ func (s *Sink) add(event faultEvent, at time.Time, missed bool) *fault {
 	current.latest = event.text
 	current.latestName = event.name
 	current.lastAt = at
+	current.seenAt = now
 	current.total++
 	current.unreported++
 	s.replaying = s.replaying || missed
@@ -74,7 +76,7 @@ func (s *Sink) fresh() []*fault {
 func (s *Sink) sweep(now time.Time) {
 	var ended []*fault
 	for key, current := range s.faults {
-		if s.replaying || now.Sub(current.lastAt) < s.gap {
+		if s.replaying || now.Sub(current.seenAt) < s.gap {
 			continue
 		}
 		delete(s.faults, key)

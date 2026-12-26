@@ -39,7 +39,7 @@ type signature struct {
 
 var (
 	deviceToken   = regexp.MustCompile(`^[A-Za-z0-9._/-]{1,32}$`)
-	ignoredDevice = regexp.MustCompile(`^(?:sr|loop)\d+$`)
+	ignoredDevice = regexp.MustCompile(`^(?:sr\d+|loop\d+(?:p\d+)?)$`)
 	deviceNumber  = regexp.MustCompile(`^\d+:(\d+)$`)
 
 	signatures = []signature{
@@ -53,7 +53,7 @@ var (
 		{class: classMapper, match: regexp.MustCompile(`^device-mapper: snapshots: (?:Invalidating snapshot|Snapshot (?:overflowed|is invalid|is marked invalid)|Corruption detected|.+: shutting down merge)`)},
 		{class: classMapper, match: regexp.MustCompile(`^device-mapper: thin: (?:(\S+): )?(?:aborting current metadata transaction|failed to abort metadata transaction|failed to set 'needs_check' flag in metadata|metadata operation '|bio unserviceable|unable to switch pool to write mode until repaired|Could not get free metadata blocks|No free metadata blocks|(?:pool target|metadata device) \(\d+ blocks\) too small: expected \d+|failed to retrieve (?:data|metadata) device size|unable to grow the (?:data|metadata) device until repaired|Discard doesn't respect bio prison limits)`)},
 		{class: classMapper, match: regexp.MustCompile(`^device-mapper: thin: (?:\S+: )?(?:alloc_data_block\(\) failed|dm_thin_find_block\(\) failed)`)},
-		{class: classMapper, match: regexp.MustCompile(`^device-mapper: table: (?:(\S+): )?.*\b(?:unknown target type|Device lookup failed|Gap in table|preresume failed|table load rejected|Inconsistent table|too small for target|not in table devices list)`)},
+		{class: classMapper, match: regexp.MustCompile(`^device-mapper: table: (?:(\d+:\d+): )?.*\b(?:unknown target type|Device lookup failed|Gap in table|preresume failed|table load rejected|Inconsistent table|too small for target|not in table devices list)`)},
 		{class: classMapper, match: regexp.MustCompile(`^device-mapper: ioctl: (?:error adding target to table|unable to find target|device has been removed from the dev hash table|unable to set up device queue for new table)`)},
 	}
 )
@@ -65,13 +65,13 @@ func classify(message string) (faultEvent, bool) {
 			continue
 		}
 		device := strings.TrimSpace(firstGroup(groups))
-		if ignoredDevice.MatchString(device) {
-			return faultEvent{}, false
-		}
 		if sig.class == classMapper {
 			device = numberedDevice(device)
 		} else {
 			device = journalDevice(device)
+		}
+		if ignoredDevice.MatchString(device) {
+			return faultEvent{}, false
 		}
 		if !deviceToken.MatchString(device) {
 			device = ""
@@ -85,7 +85,7 @@ func numberedDevice(name string) string {
 	if match := deviceNumber.FindStringSubmatch(name); match != nil {
 		return "dm-" + match[1]
 	}
-	return name
+	return ""
 }
 
 func firstGroup(groups []string) string {

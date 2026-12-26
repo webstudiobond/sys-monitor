@@ -108,6 +108,8 @@ func TestClassifyIgnoresRoutineKernelNoise(t *testing.T) {
 		"EXT4-fs (dm-3): mounted filesystem on dm-3.",
 		snapshotMountedReadOnly(),
 		"EXT4-fs (dm-3): unmounting filesystem.",
+		"EXT4-fs (dm-3): unmounting filesystem 00000000-0000-0000-0000-000000000001.",
+		"EXT4-fs (dm-3): re-mounted 00000000-0000-0000-0000-000000000001 r/w.",
 		"EXT4-fs (dm-3): recovery complete",
 		"EXT4-fs (dm-3): orphan cleanup on readonly fs",
 		"EXT4-fs (dm-3): 12 orphan inode(s) deleted",
@@ -149,6 +151,10 @@ func TestClassifyIgnoresOpticalAndLoopDevices(t *testing.T) {
 		"blk_update_request: I/O error, dev sr0, sector 64 op 0x0:(read) flags 0x0 phys_seg 1 prio class 0",
 		"critical medium error, dev sr1, sector 5 op 0x0:(read) flags 0x0 phys_seg 1 prio class 0",
 		"Buffer I/O error on dev loop0, logical block 8, lost page sync write",
+		"Buffer I/O error on dev loop12p3, logical block 8, lost page sync write",
+		"EXT4-fs error (device loop0-8): ext4_find_entry:1578: inode #2: comm app: reading directory lblock 0",
+		"Aborting journal on device loop0p1-8.",
+		"JBD2: I/O error when updating journal superblock for sr0-8.",
 	}
 
 	for _, line := range lines {
@@ -169,6 +175,8 @@ func TestClassifyKeepsErrorsWithoutAKnownDevice(t *testing.T) {
 		{name: "device with spaces", line: fsErrorPrefix() + "dm 0-8): ext4_find_entry:1578: inode #2: comm app"},
 		{name: "device name too long", line: fsErrorPrefix() + "dm-" + strings.Repeat("1", 40) + "-8): ext4_journal_check_start:83: Detected aborted journal"},
 		{name: "device number too long", line: tableMessage("253:"+strings.Repeat("1", 40), "linear", "Device lookup failed (-ENOENT)")},
+		{name: "table target without device number", line: "device-mapper: table: linear: Device lookup failed (-ENOENT)"},
+		{name: "thin non-numeric prefix", line: "device-mapper: thin: commit_pool: aborting current metadata transaction"},
 	}
 
 	for _, tc := range tests {

@@ -59,4 +59,5 @@ func (s *Sink) deliver(ctx context.Context, now time.Time) {
 		s.queue = s.queue[1:]
 		sent = true
 	}
+	s.queue = nil
 }
