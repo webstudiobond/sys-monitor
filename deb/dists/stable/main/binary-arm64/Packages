@@ -1,4 +1,106 @@
 Package: sys-monitor
+Version: 0.1.1
+Architecture: arm64
+Maintainer: underhax <https://github.com/underhax>
+Installed-Size: 7045
+Pre-Depends: passwd
+Depends: systemd, passwd
+Filename: pool/main/sys-monitor_0.1.1_arm64.deb
+Size: 3011984
+MD5sum: 22207831358578960e8c733eded66752
+SHA1: 74e232ddcc281b5e8ce40d0b0976bb4ffc8dc9e2
+SHA256: 213c271298b8b604d63f5cf5b3183049b4b6d5508f605c2577ac91ddc8eca685
+Section: admin
+Priority: optional
+Homepage: https://github.com/webstudiobond/sys-monitor
+Description: SSH login and high load monitor with Telegram, Matrix, and ntfy notifications
+
+Package: sys-monitor
+Version: 0.1.2
+Architecture: arm64
+Maintainer: underhax <https://github.com/underhax>
+Installed-Size: 7045
+Pre-Depends: passwd
+Depends: systemd, passwd
+Filename: pool/main/sys-monitor_0.1.2_arm64.deb
+Size: 3011956
+MD5sum: acc9373a19a51cc2d9c8f2661f3fe1cd
+SHA1: 8b6a2be777b112e47547d7c73d1b3b34e1443235
+SHA256: 633d96216581514439c29846864768c1c91142a7cc66881d9ea46599d613a885
+Section: admin
+Priority: optional
+Homepage: https://github.com/webstudiobond/sys-monitor
+Description: SSH login and high load monitor with Telegram, Matrix, and ntfy notifications
+
+Package: sys-monitor
+Version: 0.2.0
+Architecture: arm64
+Maintainer: underhax <https://github.com/underhax>
+Installed-Size: 7045
+Pre-Depends: passwd
+Depends: systemd, passwd
+Filename: pool/main/sys-monitor_0.2.0_arm64.deb
+Size: 3015688
+MD5sum: b914a767f560d6a1b7f23676da165f28
+SHA1: cb9ff76063ffac13f204a9d11fc90148092b85c9
+SHA256: 40a35fe68d233b67afc8331803e1f87b175419575b6c68d32a1dfee1973a2d74
+Section: admin
+Priority: optional
+Homepage: https://github.com/webstudiobond/sys-monitor
+Description: SSH login and high load monitor with Telegram, Matrix, and ntfy notifications
+
+Package: sys-monitor
+Version: 0.3.0
+Architecture: arm64
+Maintainer: underhax <https://github.com/underhax>
+Installed-Size: 7045
+Pre-Depends: passwd
+Depends: systemd, passwd
+Filename: pool/main/sys-monitor_0.3.0_arm64.deb
+Size: 3018354
+MD5sum: 772db4a5ffd40f98c0d9cfe70d0aa814
+SHA1: 608f08a6bf2cbe36d9a1feee963b2d1b67c04a5f
+SHA256: bd2ffd3370fd90f1f7f41bb648fef194daf9d21ba24eb22bf932a656e49914d3
+Section: admin
+Priority: optional
+Homepage: https://github.com/webstudiobond/sys-monitor
+Description: SSH login and high load monitor with Telegram, Matrix, and ntfy notifications
+
+Package: sys-monitor
+Version: 0.4.0
+Architecture: arm64
+Maintainer: underhax <https://github.com/underhax>
+Installed-Size: 7302
+Pre-Depends: passwd
+Depends: systemd, passwd
+Filename: pool/main/sys-monitor_0.4.0_arm64.deb
+Size: 3105314
+MD5sum: a16007e5267a80969fdc9497cbe16d1a
+SHA1: 6bae27814ce31cbbad7541d12f145a55b312b658
+SHA256: 0d65c594078ed263abf835d234d5161a81e2e23e465817bf932b541591d2c200
+Section: admin
+Priority: optional
+Homepage: https://github.com/webstudiobond/sys-monitor
+Description: SSH login and high load monitor with Telegram, Matrix, and ntfy notifications
+
+Package: sys-monitor
+Version: 0.5.0
+Architecture: arm64
+Maintainer: underhax <https://github.com/underhax>
+Installed-Size: 7302
+Pre-Depends: passwd
+Depends: systemd, passwd
+Filename: pool/main/sys-monitor_0.5.0_arm64.deb
+Size: 3115550
+MD5sum: 6601f439ab18108769bea98a80491958
+SHA1: 0bb9db8dacc43aec66b423d989f10a9bee90123b
+SHA256: 6d6a53dae3ebe1f59d17d02525af194152db1146f2b4cecadad11fc1a3bf6601
+Section: admin
+Priority: optional
+Homepage: https://github.com/webstudiobond/sys-monitor
+Description: SSH login and high load monitor with Telegram, Matrix, and ntfy notifications
+
+Package: sys-monitor
 Version: 0.6.0
 Architecture: arm64
 Maintainer: underhax <https://github.com/underhax>
@@ -10,6 +112,23 @@ Size: 3131922
 MD5sum: df6c1be2c044f7f2cd08a97e5c7be89f
 SHA1: 2e8bdbd4106f58319a997a9c9daaf5869fee91cc
 SHA256: 2c29dd13786ea46ded074900825d451ad3e73fc135c8899f501343c749421487
+Section: admin
+Priority: optional
+Homepage: https://github.com/webstudiobond/sys-monitor
+Description: SSH login and high load monitor with Telegram, Matrix, and ntfy notifications
+
+Package: sys-monitor
+Version: 0.7.0
+Architecture: arm64
+Maintainer: underhax <https://github.com/underhax>
+Installed-Size: 7430
+Pre-Depends: passwd
+Depends: systemd, passwd, ca-certificates
+Filename: pool/main/sys-monitor_0.7.0_arm64.deb
+Size: 3147860
+MD5sum: 0573b8f62a26c53c8a74b38f8dcfc369
+SHA1: d698cc4501f11453b00ca420cff7a621bb73c060
+SHA256: 94d7c97476200d44363e3aac8f7462f4204580531c4919d02d0dfb25b25f7886
 Section: admin
 Priority: optional
 Homepage: https://github.com/webstudiobond/sys-monitor
