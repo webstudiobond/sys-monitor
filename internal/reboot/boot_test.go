@@ -218,10 +218,14 @@ func TestParseUptime(t *testing.T) {
 		{name: "blank text", text: " \n"},
 		{name: "no number", text: "soon"},
 		{name: "negative", text: "-1.00"},
+		{name: "negative zero", text: "-0.50"},
+		{name: "explicit plus sign", text: "+1.5"},
 		{name: "dropped fraction", text: "1."},
 		{name: "too many fractional digits", text: "1.1234567890"},
 		{name: "fraction instead of digits", text: "1.5ms"},
 		{name: "beyond the duration range", text: "99999999999999999999"},
+		{name: "maximum representable duration", text: "9223372036.854775807", want: 9223372036*time.Second + 854775807, valid: true},
+		{name: "fractional nanosecond overflow", text: "9223372036.854775808"},
 	}
 
 	for _, tc := range tests {

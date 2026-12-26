@@ -11,24 +11,22 @@ import (
 )
 
 type change struct {
-	bootedAt  time.Time
-	started   time.Time
-	heartbeat time.Time
-	stoppedAt *time.Time
-	id        string
+	observedAt time.Time
+	savedAt    time.Time
+	stoppedAt  *time.Time
+	id         string
+	uptime     time.Duration
+	hasUptime  bool
 }
 
 func newChange(running boot, saved *state.State, now time.Time) change {
-	var bootedAt time.Time
-	if running.hasUptime {
-		bootedAt = now.Add(-running.uptime)
-	}
 	return change{
-		id:        running.id,
-		bootedAt:  bootedAt,
-		started:   now,
-		heartbeat: heartbeatOf(saved.SavedAt, bootedAt),
-		stoppedAt: saved.StoppedAt,
+		observedAt: now,
+		savedAt:    saved.SavedAt,
+		stoppedAt:  saved.StoppedAt,
+		id:         running.id,
+		uptime:     running.uptime,
+		hasUptime:  running.hasUptime,
 	}
 }
 
@@ -40,14 +38,20 @@ func heartbeatOf(savedAt, bootedAt time.Time) time.Time {
 }
 
 func rebootMessage(server string, event *change, now time.Time) notify.Message {
+	elapsed := max(now.Sub(event.observedAt), 0)
+	startedAt := now.Add(-elapsed)
+
 	var body strings.Builder
 	fmt.Fprintf(&body, "Time: %s\nBoot ID: %s", now.Format(time.DateTime), event.id)
-	if !event.bootedAt.IsZero() {
-		fmt.Fprintf(&body, "\nBoot Time: %s\nUptime: %s", event.bootedAt.Format(time.DateTime), formatDuration(now.Sub(event.bootedAt)))
+	var bootTime time.Time
+	if event.hasUptime {
+		currentUptime := event.uptime + elapsed
+		bootTime = now.Add(-currentUptime)
+		fmt.Fprintf(&body, "\nBoot Time: %s\nUptime: %s", bootTime.Format(time.DateTime), formatDuration(currentUptime))
 	}
-	if !event.heartbeat.IsZero() {
+	if heartbeat := heartbeatOf(event.savedAt, bootTime); !heartbeat.IsZero() {
 		fmt.Fprintf(&body, "\nDowntime: %s\nLast Heartbeat: %s",
-			formatDuration(event.started.Sub(event.heartbeat)), event.heartbeat.Format(time.DateTime))
+			formatDuration(startedAt.Sub(heartbeat)), heartbeat.Format(time.DateTime))
 	}
 
 	body.WriteString("\nShutdown: ")

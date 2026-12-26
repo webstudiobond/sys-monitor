@@ -248,7 +248,7 @@ func TestLoadRejectsBrokenState(t *testing.T) {
 			if err := os.WriteFile(path, []byte(tc.raw), fileMode); err != nil {
 				t.Fatalf("write state: %v", err)
 			}
-			if _, err := Load(path); err == nil || !errors.Is(err, errCorruptState) {
+			if _, err := Load(path); err == nil || !errors.Is(err, ErrCorrupt) {
 				t.Fatalf("expected the broken state to surface as corrupt, got %v", err)
 			}
 		})

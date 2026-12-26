@@ -4,6 +4,7 @@ package reboot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -29,18 +30,22 @@ type Settings struct {
 // Monitor reports a boot of the host that differs from the recorded one and marks a clean stop of
 // the daemon, so that the report of the next boot can tell a clean reboot from an abrupt one.
 type Monitor struct {
-	notifier  notify.Notifier
-	logger    *slog.Logger
-	clock     func() time.Time
-	read      func() (boot, error)
-	change    change
-	path      string
-	server    string
-	running   boot
-	retryBase time.Duration
-	stateWait time.Duration
-	pending   bool
-	recorded  bool
+	notifier   notify.Notifier
+	logger     *slog.Logger
+	clock      func() time.Time
+	read       func() (boot, error)
+	load       func(string) (state.State, error)
+	update     func(string, func(*state.State)) error
+	observedAt time.Time
+	change     change
+	path       string
+	server     string
+	running    boot
+	retryBase  time.Duration
+	stateWait  time.Duration
+	pending    bool
+	recorded   bool
+	undecided  bool
 }
 
 // NewMonitor creates a monitor that reports new boots to notifier and keeps its records at
@@ -51,6 +56,8 @@ func NewMonitor(notifier notify.Notifier, settings Settings) *Monitor {
 		logger:    slog.Default(),
 		clock:     time.Now,
 		read:      defaultBoot,
+		load:      state.Load,
+		update:    state.Update,
 		path:      settings.StatePath,
 		server:    settings.ServerName,
 		retryBase: sendRetryBase,
@@ -68,19 +75,34 @@ func (m *Monitor) Observe() {
 		return
 	}
 	m.running = running
-	saved := m.saved()
+	m.observedAt = m.clock()
+	saved, err := m.load(m.path)
+	if err != nil {
+		if errors.Is(err, state.ErrCorrupt) {
+			m.logger.Warn("reboot state is unreadable, treating this start as the first one", "error", err)
+			m.decide(&state.State{})
+			return
+		}
+		m.undecided = true
+		m.logger.Warn("reboot state cannot be read, retrying until it becomes readable", "error", err)
+		return
+	}
+	m.decide(&saved)
+}
+
+func (m *Monitor) decide(saved *state.State) {
 	switch {
 	case !bootIDPattern.MatchString(saved.BootID):
-		m.logger.Info("recording the running boot without reporting it", "boot_id", running.id)
+		m.logger.Info("recording the running boot without reporting it", "boot_id", m.running.id)
 		m.record()
-	case saved.BootID == running.id && saved.StoppedAt != nil:
+	case saved.BootID == m.running.id && saved.StoppedAt != nil:
 		m.record()
-	case saved.BootID == running.id:
+	case saved.BootID == m.running.id:
 		m.recorded = true
 	default:
 		m.pending = true
-		m.change = newChange(running, &saved, m.clock())
-		m.logger.Warn("host reboot detected", "boot_id", running.id, "clean_stop", saved.StoppedAt != nil)
+		m.change = newChange(m.running, saved, m.observedAt)
+		m.logger.Warn("host reboot detected", "boot_id", m.running.id, "clean_stop", saved.StoppedAt != nil)
 	}
 }
 
@@ -96,8 +118,14 @@ func (m *Monitor) record() {
 // Once the daemon is asked to stop, it marks the stop as clean, unless the running boot is still
 // unreported: a stop recorded then would belong to the report of this boot instead of the next one.
 func (m *Monitor) Run(ctx context.Context) {
-	if m.pending {
+	if m.undecided && !m.resolve(ctx) {
+		return
+	}
+	switch {
+	case m.pending:
 		m.report(ctx)
+	case m.running.id != "" && !m.recorded:
+		m.recorded = m.persist(ctx)
 	}
 	<-ctx.Done()
 	if m.recorded {
@@ -105,17 +133,29 @@ func (m *Monitor) Run(ctx context.Context) {
 	}
 }
 
-func (m *Monitor) saved() state.State {
-	saved, err := state.Load(m.path)
-	if err != nil {
-		m.logger.Warn("reboot state is unreadable, treating this start as the first one", "error", err)
-		return state.State{}
+func (m *Monitor) resolve(ctx context.Context) bool {
+	for {
+		if !m.waitFor(ctx, m.stateWait) {
+			return false
+		}
+		saved, err := m.load(m.path)
+		if err == nil {
+			m.undecided = false
+			m.decide(&saved)
+			return true
+		}
+		if errors.Is(err, state.ErrCorrupt) {
+			m.undecided = false
+			m.logger.Warn("reboot state is unreadable, treating this start as the first one", "error", err)
+			m.decide(&state.State{})
+			return true
+		}
+		m.logger.Debug("reboot state still cannot be read", "error", err)
 	}
-	return saved
 }
 
 func (m *Monitor) save() error {
-	err := state.Update(m.path, func(current *state.State) {
+	err := m.update(m.path, func(current *state.State) {
 		current.BootID = m.running.id
 		current.StoppedAt = nil
 	})
@@ -145,12 +185,21 @@ func (m *Monitor) report(ctx context.Context) {
 }
 
 func (m *Monitor) persist(ctx context.Context) bool {
+	warned := false
 	for ctx.Err() == nil {
 		err := m.save()
 		if err == nil {
+			if warned {
+				m.logger.Info("boot state recorded after previous write failure", "boot_id", m.running.id)
+			}
 			return true
 		}
-		m.logger.Error("the reported boot cannot be recorded, retrying", "error", err)
+		if !warned {
+			warned = true
+			m.logger.Error("the reported boot cannot be recorded, retrying", "error", err)
+		} else {
+			m.logger.Debug("the reported boot still cannot be recorded", "error", err)
+		}
 		if !m.waitFor(ctx, m.stateWait) {
 			break
 		}
@@ -160,7 +209,7 @@ func (m *Monitor) persist(ctx context.Context) bool {
 
 func (m *Monitor) markStopped() {
 	stoppedAt := m.clock()
-	err := state.Update(m.path, func(current *state.State) {
+	err := m.update(m.path, func(current *state.State) {
 		current.StoppedAt = &stoppedAt
 	})
 	if err != nil {

@@ -25,10 +25,11 @@ const (
 // DefaultPath is where systemd keeps the state file of the daemon.
 const DefaultPath = "/var/lib/sys-monitor/state.json"
 
-var (
-	errCorruptState = errors.New("state file is corrupt")
-	stateMu         sync.Mutex
-)
+// ErrCorrupt reports that the on-disk state file contains invalid JSON, null, or exceeds the size
+// limit, distinguishing permanent data corruption from transient I/O errors or non-regular files.
+var ErrCorrupt = errors.New("state file is corrupt")
+
+var stateMu sync.Mutex
 
 var (
 	fileClose    = (*os.File).Close
@@ -92,7 +93,7 @@ func loadState(path string) (State, error) {
 		err = closeErr
 	}
 	if err != nil {
-		if errors.Is(err, errCorruptState) {
+		if errors.Is(err, ErrCorrupt) {
 			return State{}, err
 		}
 		return State{}, fmt.Errorf("read state %q: %w", path, err)
@@ -168,7 +169,7 @@ func readBounded(file io.ReadCloser, limit int64) ([]byte, error) {
 		return nil, fmt.Errorf("close state file: %w", closeErr)
 	}
 	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("%w: state file exceeds maximum size of %d bytes", errCorruptState, limit)
+		return nil, fmt.Errorf("%w: state file exceeds maximum size of %d bytes", ErrCorrupt, limit)
 	}
 	return data, nil
 }
@@ -176,10 +177,10 @@ func readBounded(file io.ReadCloser, limit int64) ([]byte, error) {
 func decodeState(path string, data []byte) (State, error) {
 	var current *State
 	if err := json.Unmarshal(data, &current); err != nil {
-		return State{}, fmt.Errorf("%w: decode state %q: %w", errCorruptState, path, err)
+		return State{}, fmt.Errorf("%w: decode state %q: %w", ErrCorrupt, path, err)
 	}
 	if current == nil {
-		return State{}, fmt.Errorf("%w: decode state %q: null is not a state", errCorruptState, path)
+		return State{}, fmt.Errorf("%w: decode state %q: null is not a state", ErrCorrupt, path)
 	}
 	return *current, nil
 }
@@ -201,7 +202,7 @@ func Update(path string, mutate func(*State)) error {
 
 	current, err := loadState(path)
 	if err != nil {
-		if !errors.Is(err, errCorruptState) {
+		if !errors.Is(err, ErrCorrupt) {
 			return err
 		}
 		slog.Warn("state file is corrupt, resetting it", "path", path, "error", err)

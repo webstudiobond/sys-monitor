@@ -10,19 +10,19 @@ import (
 func TestRebootMessage(t *testing.T) {
 	t.Parallel()
 
-	bootedAt := time.Date(2026, time.December, 19, 11, 58, 37, 0, time.UTC)
-	stoppedAt := bootedAt.Add(-7 * time.Minute)
-	later := bootedAt.Add(3*24*time.Hour + 7*time.Hour + 25*time.Minute)
+	stoppedAt := startedAt.Add(-8*time.Minute - 23*time.Second)
+	later := startedAt.Add(3*24*time.Hour + 7*time.Hour + 23*time.Minute + 37*time.Second)
+	earlier := startedAt.Add(-10 * time.Minute)
 	tests := []struct {
-		name  string
-		event change
 		now   time.Time
+		name  string
 		want  string
+		event change
 	}{
 		{
 			name: "clean stop",
 			event: change{
-				bootedAt: bootedAt, started: startedAt, heartbeat: stoppedAt, stoppedAt: &stoppedAt, id: runningBoot,
+				observedAt: startedAt, savedAt: stoppedAt, stoppedAt: &stoppedAt, id: runningBoot, uptime: bootUptime, hasUptime: true,
 			},
 			want: "Time: 2026-12-19 12:00:00\nBoot ID: aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\n" +
 				"Boot Time: 2026-12-19 11:58:37\nUptime: 1m23s\nDowntime: 8m23s\nLast Heartbeat: 2026-12-19 11:51:37\n" +
@@ -31,7 +31,7 @@ func TestRebootMessage(t *testing.T) {
 		{
 			name: "abrupt end",
 			event: change{
-				bootedAt: bootedAt, started: startedAt, heartbeat: stoppedAt, id: runningBoot,
+				observedAt: startedAt, savedAt: stoppedAt, id: runningBoot, uptime: bootUptime, hasUptime: true,
 			},
 			want: "Time: 2026-12-19 12:00:00\nBoot ID: aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\n" +
 				"Boot Time: 2026-12-19 11:58:37\nUptime: 1m23s\nDowntime: 8m23s\nLast Heartbeat: 2026-12-19 11:51:37\n" +
@@ -40,7 +40,7 @@ func TestRebootMessage(t *testing.T) {
 		{
 			name: "unknown boot time",
 			event: change{
-				started: startedAt, heartbeat: stoppedAt, stoppedAt: &stoppedAt, id: runningBoot,
+				observedAt: startedAt, savedAt: stoppedAt, stoppedAt: &stoppedAt, id: runningBoot,
 			},
 			want: "Time: 2026-12-19 12:00:00\nBoot ID: aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\n" +
 				"Downtime: 8m23s\nLast Heartbeat: 2026-12-19 11:51:37\nShutdown: daemon stopped cleanly at 2026-12-19 11:51:37",
@@ -48,7 +48,7 @@ func TestRebootMessage(t *testing.T) {
 		{
 			name: "no heartbeat",
 			event: change{
-				bootedAt: bootedAt, started: startedAt, stoppedAt: &stoppedAt, id: runningBoot,
+				observedAt: startedAt, stoppedAt: &stoppedAt, id: runningBoot, uptime: bootUptime, hasUptime: true,
 			},
 			want: "Time: 2026-12-19 12:00:00\nBoot ID: aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\n" +
 				"Boot Time: 2026-12-19 11:58:37\nUptime: 1m23s\nShutdown: daemon stopped cleanly at 2026-12-19 11:51:37",
@@ -56,11 +56,21 @@ func TestRebootMessage(t *testing.T) {
 		{
 			name: "late report",
 			event: change{
-				bootedAt: bootedAt, started: startedAt, heartbeat: stoppedAt, id: runningBoot,
+				observedAt: startedAt, savedAt: stoppedAt, id: runningBoot, uptime: bootUptime, hasUptime: true,
 			},
 			now: later,
 			want: "Time: 2026-12-22 19:23:37\nBoot ID: aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\n" +
 				"Boot Time: 2026-12-19 11:58:37\nUptime: 3d7h\nDowntime: 8m23s\nLast Heartbeat: 2026-12-19 11:51:37\n" +
+				"Shutdown: no clean daemon stop was recorded",
+		},
+		{
+			name: "backward clock jump keeps uptime and hides inconsistent heartbeat",
+			event: change{
+				observedAt: startedAt, savedAt: stoppedAt, id: runningBoot, uptime: bootUptime, hasUptime: true,
+			},
+			now: earlier,
+			want: "Time: 2026-12-19 11:50:00\nBoot ID: aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\n" +
+				"Boot Time: 2026-12-19 11:48:37\nUptime: 1m23s\n" +
 				"Shutdown: no clean daemon stop was recorded",
 		},
 	}
@@ -84,14 +94,13 @@ func TestRebootMessage(t *testing.T) {
 func TestRebootMessageTitlesTheEndOfThePreviousBoot(t *testing.T) {
 	t.Parallel()
 
-	bootedAt := time.Date(2026, time.December, 19, 11, 58, 37, 0, time.UTC)
-	stoppedAt := bootedAt.Add(-7 * time.Minute)
-	clean := change{bootedAt: bootedAt, started: startedAt, stoppedAt: &stoppedAt, id: runningBoot}
+	stoppedAt := startedAt.Add(-8*time.Minute - 23*time.Second)
+	clean := change{observedAt: startedAt, stoppedAt: &stoppedAt, id: runningBoot, uptime: bootUptime, hasUptime: true}
 	if title := rebootMessage(serverName, &clean, startedAt).Title; title != "🔄 Reboot: srv" {
 		t.Fatalf("expected a reboot after a clean stop to be titled plainly, got %q", title)
 	}
 
-	abrupt := change{bootedAt: bootedAt, started: startedAt, id: runningBoot}
+	abrupt := change{observedAt: startedAt, id: runningBoot, uptime: bootUptime, hasUptime: true}
 	if title := rebootMessage(serverName, &abrupt, startedAt).Title; title != "🚨 Unexpected Reboot: srv" {
 		t.Fatalf("expected a reboot without a clean stop to be titled unexpected, got %q", title)
 	}

@@ -345,3 +345,144 @@ func TestPendingMonitorClearPersistAndRepeatedErrors(t *testing.T) {
 		t.Fatal("expected savedPresent to stay true when clearing state fails")
 	}
 }
+
+func TestPendingMonitorRetriesTransientLoadAndPersist(t *testing.T) {
+	t.Parallel()
+
+	t.Run("reported state survives deferred restore and flushes pending record", func(t *testing.T) {
+		t.Parallel()
+
+		now := time.Date(2026, time.December, 22, 18, 0, 0, 0, time.UTC)
+		status := pendingStatus{bootID: "11223344-2222-4333-8444-555555555555", installedKernel: "7.3.0-2-generic", marker: true}
+		var logs syncedBuffer
+		monitor, _ := newTestPendingMonitor(t, 0, 24*time.Hour, func() (pendingStatus, error) {
+			return status, nil
+		})
+		monitor.logger = capturingLogger(&logs)
+
+		saved := state.State{
+			RebootRequired: &state.PendingRebootState{
+				ReportedAt: now.Add(-time.Hour),
+				BootID:     status.bootID,
+				Kernel:     "7.3.0-1-generic",
+			},
+		}
+		loadErr := errors.New("temp read err")
+		persistErr := errors.New("temp write err")
+		monitor.load = func(string) (state.State, error) {
+			return saved, loadErr
+		}
+		monitor.update = func(_ string, mutate func(*state.State)) error {
+			if persistErr != nil {
+				return persistErr
+			}
+			mutate(&saved)
+			return nil
+		}
+
+		notifier := &fakeNotifier{}
+		monitor.Check(t.Context(), notifier, now)
+		monitor.Check(t.Context(), notifier, now.Add(time.Minute))
+		if monitor.loaded || monitor.pendingRecord == nil || len(notifier.sent) != 1 {
+			t.Fatalf("expected unloaded state with pendingRecord after 1 alert, got loaded=%v pending=%+v sent=%d", monitor.loaded, monitor.pendingRecord, len(notifier.sent))
+		}
+		if got := strings.Count(logs.String(), "pending reboot state is unreadable"); got != 1 {
+			t.Fatalf("expected single warn log for repeated load errors, got %d in %q", got, logs.String())
+		}
+		if got := strings.Count(logs.String(), "pending reboot state cannot be persisted"); got != 1 {
+			t.Fatalf("expected single warn log for repeated persist errors, got %d in %q", got, logs.String())
+		}
+
+		loadErr = nil
+		persistErr = nil
+		monitor.Check(t.Context(), notifier, now.Add(2*time.Minute))
+		if !monitor.loaded || monitor.pendingRecord != nil || !monitor.savedPresent {
+			t.Fatalf("expected loaded and flushed state, got loaded=%v pending=%+v savedPresent=%v", monitor.loaded, monitor.pendingRecord, monitor.savedPresent)
+		}
+		if saved.RebootRequired == nil || saved.RebootRequired.Kernel != "7.3.0-2-generic" {
+			t.Fatalf("expected fresher in-memory kernel to persist, got %+v", saved.RebootRequired)
+		}
+		assertLogged(t, &logs, "pending reboot state persisted after previous write failure")
+	})
+
+	t.Run("deferred restore suppresses alert during grace", func(t *testing.T) {
+		t.Parallel()
+
+		now := time.Date(2026, time.December, 22, 19, 0, 0, 0, time.UTC)
+		status := pendingStatus{bootID: "55667788-2222-4333-8444-555555555555", marker: true}
+		monitor, _ := newTestPendingMonitor(t, time.Hour, 24*time.Hour, func() (pendingStatus, error) {
+			return status, nil
+		})
+		loadErr := errors.New("temp read err")
+		monitor.load = func(string) (state.State, error) {
+			if loadErr != nil {
+				return state.State{}, loadErr
+			}
+			return state.State{
+				RebootRequired: &state.PendingRebootState{ReportedAt: now.Add(-time.Hour), BootID: status.bootID, Marker: true},
+			}, nil
+		}
+
+		notifier := &fakeNotifier{}
+		monitor.Check(t.Context(), notifier, now)
+		loadErr = nil
+		monitor.Check(t.Context(), notifier, now.Add(2*time.Minute))
+		monitor.Check(t.Context(), notifier, now.Add(2*time.Hour))
+		if len(notifier.sent) != 0 {
+			t.Fatalf("expected deferred restore to suppress duplicate alert, got %+v", notifier.sent)
+		}
+	})
+}
+
+func TestPendingMonitorRebuildsUndeliveredWhenKernelChanges(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, time.December, 22, 20, 0, 0, 0, time.UTC)
+	status := pendingStatus{bootID: "99aabbcc-2222-4333-8444-555555555555", marker: true}
+	monitor, path := newTestPendingMonitor(t, 0, 24*time.Hour, func() (pendingStatus, error) {
+		return status, nil
+	})
+
+	notifier := &fakeNotifier{err: errors.New("channel down")}
+	monitor.Check(t.Context(), notifier, now)
+	markerID := monitor.undelivered.ID
+
+	status.runningKernel = "7.4.0-10-generic"
+	status.installedKernel = "7.4.0-15-generic"
+	notifier.err = nil
+	monitor.Check(t.Context(), notifier, now.Add(time.Minute))
+
+	if len(notifier.sent) != 1 || notifier.sent[0].ID == markerID || !strings.Contains(notifier.sent[0].Body, "7.4.0-15-generic") {
+		t.Fatalf("expected rebuilt alert with new kernel and ID, got %+v (old ID %q)", notifier.sent, markerID)
+	}
+	saved, err := state.Load(path)
+	if err != nil || saved.RebootRequired == nil || saved.RebootRequired.Kernel != "7.4.0-15-generic" {
+		t.Fatalf("expected persisted kernel to match sent alert, got %+v, %v", saved.RebootRequired, err)
+	}
+}
+
+func TestPendingMonitorWorksWithoutStatePath(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, time.December, 22, 21, 0, 0, 0, time.UTC)
+	status := pendingStatus{bootID: "ddeeff00-2222-4333-8444-555555555555", marker: true}
+	monitor := NewPendingMonitor(PendingSettings{
+		ServerName:    "stateless.example.org",
+		CheckInterval: 15 * time.Minute,
+		Cooldown:      24 * time.Hour,
+	})
+	monitor.inspect = func() (pendingStatus, error) {
+		return status, nil
+	}
+
+	notifier := &fakeNotifier{}
+	monitor.Check(t.Context(), notifier, now)
+	if !monitor.loaded || len(notifier.sent) != 1 {
+		t.Fatalf("expected stateless monitor to alert cleanly, got loaded=%v sent=%d", monitor.loaded, len(notifier.sent))
+	}
+	status.marker = false
+	monitor.Check(t.Context(), notifier, now.Add(time.Minute))
+	if monitor.reported {
+		t.Fatal("expected clear to succeed without state path")
+	}
+}

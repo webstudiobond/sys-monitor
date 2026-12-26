@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -414,4 +415,110 @@ func TestObserveSkipsAnUnidentifiableBoot(t *testing.T) {
 	if saved := r.load(t); saved.BootID != previousBoot || saved.StoppedAt == nil {
 		t.Fatalf("expected an unidentifiable boot to leave the state alone, got %+v", saved)
 	}
+}
+
+func TestRunRetriesRecordingUnrecordedBoot(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t)
+	var logs syncedBuffer
+	r.monitor.logger = capturingLogger(&logs)
+	var failures atomic.Int32
+	failures.Store(3)
+	r.monitor.update = func(path string, mutate func(*state.State)) error {
+		if failures.Add(-1) >= 0 {
+			return errors.New("temporary write failure")
+		}
+		return state.Update(path, mutate)
+	}
+
+	r.monitor.Observe()
+	if r.monitor.recorded || r.monitor.running.id != runningBoot {
+		t.Fatalf("expected running boot captured as unrecorded, got recorded=%v running=%+v", r.monitor.recorded, r.monitor.running)
+	}
+
+	stop := r.start(t)
+	awaitLogged(t, &logs, "boot state recorded after previous write failure")
+	if got := strings.Count(logs.String(), "the reported boot cannot be recorded, retrying"); got != 1 {
+		t.Fatalf("expected a single error log for repeated persist failures, got %d in %q", got, logs.String())
+	}
+	stop(t)
+	if saved := r.load(t); saved.BootID != runningBoot || saved.StoppedAt == nil {
+		t.Fatalf("expected boot and clean stop recorded after retry, got %+v", saved)
+	}
+}
+
+func TestObserveDefersTransientLoadFailureWithoutLosingReboot(t *testing.T) {
+	t.Parallel()
+
+	t.Run("transient error resolves to reboot report", func(t *testing.T) {
+		t.Parallel()
+
+		r := newRig(t)
+		r.seed(t, &state.State{BootID: previousBoot})
+		var mode atomic.Int32
+		mode.Store(1)
+		var logs syncedBuffer
+		r.monitor.logger = capturingLogger(&logs)
+		r.monitor.load = func(path string) (state.State, error) {
+			if mode.Load() == 1 {
+				return state.State{}, errors.New("temporary EIO")
+			}
+			return state.Load(path)
+		}
+
+		r.monitor.Observe()
+		if !r.monitor.undecided || r.monitor.recorded || r.monitor.pending {
+			t.Fatalf("expected undecided monitor on transient load error, got %+v", r.monitor)
+		}
+		stop := r.start(t)
+		r.sender.expectSilence(t)
+
+		r.setClock(startedAt.Add(5 * time.Minute))
+		mode.Store(0)
+		msg := r.sender.await(t)
+		if msg.ID != runningBoot {
+			t.Fatalf("expected deferred reboot report for %s, got %+v", runningBoot, msg)
+		}
+		if !strings.Contains(msg.Body, "Boot Time: 2026-12-19 11:58:37\nUptime: 6m23s") {
+			t.Fatalf("expected Boot Time and Uptime anchored at Observe time, got:\n%s", msg.Body)
+		}
+		r.awaitBoot(t)
+		stop(t)
+	})
+
+	t.Run("transient error resolving to corrupt state starts fresh", func(t *testing.T) {
+		t.Parallel()
+
+		r := newRig(t)
+		var mode atomic.Int32
+		mode.Store(1)
+		r.monitor.load = func(string) (state.State, error) {
+			if mode.Load() == 1 {
+				return state.State{}, errors.New("temporary EIO")
+			}
+			return state.State{}, state.ErrCorrupt
+		}
+
+		r.monitor.Observe()
+		stop := r.start(t)
+		mode.Store(2)
+		r.awaitBoot(t)
+		r.sender.expectSilence(t)
+		stop(t)
+	})
+
+	t.Run("stop while undecided exits cleanly", func(t *testing.T) {
+		t.Parallel()
+
+		r := newRig(t)
+		r.monitor.stateWait = time.Hour
+		r.monitor.load = func(string) (state.State, error) {
+			return state.State{}, errors.New("persistent EIO")
+		}
+
+		r.monitor.Observe()
+		stop := r.start(t)
+		stop(t)
+	})
 }

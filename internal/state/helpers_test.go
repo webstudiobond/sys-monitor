@@ -229,7 +229,7 @@ func assertRefusedStateFile(t *testing.T, err error) {
 	t.Helper()
 
 	if err == nil || !strings.Contains(err.Error(), "state file must be a regular file and not a symlink") ||
-		errors.Is(err, errCorruptState) || errors.Is(err, fs.ErrNotExist) {
+		errors.Is(err, ErrCorrupt) || errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("expected a hard error that refuses the state file, got %v", err)
 	}
 }

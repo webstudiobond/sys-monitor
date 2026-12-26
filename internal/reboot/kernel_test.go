@@ -3,6 +3,7 @@ package reboot
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -11,65 +12,6 @@ import (
 	"strings"
 	"testing"
 )
-
-func TestSplitKernelRelease(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		release string
-		version string
-		flavor  string
-	}{
-		{release: "5.15.0-10-generic", version: "5.15.0-10", flavor: "generic"},
-		{release: "6.8.0-51-generic-64k", version: "6.8.0-51", flavor: "generic-64k"},
-		{release: "6.4.1+deb12-amd64", version: "6.4.1+deb12", flavor: "amd64"},
-		{release: "6.1.0-28-cloud-amd64", version: "6.1.0-28", flavor: "cloud-amd64"},
-		{release: "6.2.0", version: "6.2.0"},
-		{release: "6.3.0-", version: "6.3.0"},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.release, func(t *testing.T) {
-			t.Parallel()
-
-			ver, flavor := splitKernelRelease(tc.release)
-			if ver != tc.version || flavor != tc.flavor {
-				t.Fatalf("expected (%q, %q), got (%q, %q)", tc.version, tc.flavor, ver, flavor)
-			}
-		})
-	}
-}
-
-func TestCompareDebianVersion(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		a    string
-		b    string
-		want int
-	}{
-		{a: "7.0.0-56", b: "7.0.0-48", want: 1},
-		{a: "7.0.0-100", b: "7.0.0-57", want: 1},
-		{a: "6.12.122+deb13", b: "6.12.121+deb13", want: 1},
-		{a: "6.12.12", b: "6.12.9", want: 1},
-		{a: "6.9.10~rc1", b: "6.9.10", want: -1},
-		{a: "6.9.11+deb12", b: "6.9.11", want: 1},
-		{a: "7.0.0-0049", b: "7.0.0-49", want: 0},
-		{a: "9999999999999999999999", b: "9999999999999999999998", want: 1},
-		{a: "6.8.7a", b: "6.8.7+", want: -1},
-		{a: "6.5.4", b: "6.5.4", want: 0},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.a+"_vs_"+tc.b, func(t *testing.T) {
-			t.Parallel()
-
-			if got := compareDebianVersion(tc.a, tc.b); got != tc.want {
-				t.Fatalf("compareDebianVersion(%q, %q): expected %d, got %d", tc.a, tc.b, tc.want, got)
-			}
-		})
-	}
-}
 
 func makePendingFixture(t *testing.T, osRelease, bootID string, images []string, symlinks map[string]string, marker bool, pkgs string) (procDir, bootDir, runDir string) {
 	t.Helper()
@@ -180,6 +122,23 @@ func TestReadPendingStatusScenarios(t *testing.T) {
 			name:      "clean host",
 			osRelease: "6.11.8+deb13-amd64",
 			images:    []string{"vmlinuz-6.11.8+deb13-amd64", "vmlinuz-"},
+		},
+		{
+			name:      "flavorless kernel ignores backup suffixes",
+			osRelease: "6.14.0",
+			images:    []string{"vmlinuz-6.14.0", "vmlinuz-6.14.0.old", "vmlinuz-6.14.0.bak", "vmlinuz-6.14.0.dpkg-new"},
+		},
+		{
+			name:          "rc kernel upgrades to newer rc and final",
+			osRelease:     "6.15.0-rc1-arm64",
+			images:        []string{"vmlinuz-6.15.0-rc1-arm64", "vmlinuz-6.15.0-rc2-arm64", "vmlinuz-6.15.0-arm64"},
+			wantInstalled: "6.15.0-arm64",
+			wantRequired:  true,
+		},
+		{
+			name:      "numeric flavors do not mix",
+			osRelease: "6.1.0-28-686",
+			images:    []string{"vmlinuz-6.1.0-28-686", "vmlinuz-6.1.0-28-686-pae", "vmlinuz-6.1.0-28-64k", "vmlinuz-6.1.0-30-64k"},
 		},
 	}
 
@@ -330,9 +289,21 @@ func TestReadPendingStatusCloseRootFailures(t *testing.T) {
 	}
 }
 
+type fakeDirEntry struct {
+	name string
+}
+
+func (e fakeDirEntry) Name() string               { return e.name }
+func (e fakeDirEntry) IsDir() bool                { return false }
+func (e fakeDirEntry) Type() fs.FileMode          { return 0 }
+func (e fakeDirEntry) Info() (fs.FileInfo, error) { return nil, errors.New("unused") }
+
 type fakeReadDirFile struct {
 	readErr  error
 	closeErr error
+	probeErr error
+	batches  [][]fs.DirEntry
+	cursor   int
 }
 
 func (f *fakeReadDirFile) Stat() (fs.FileInfo, error) {
@@ -347,8 +318,19 @@ func (f *fakeReadDirFile) Close() error {
 	return f.closeErr
 }
 
-func (f *fakeReadDirFile) ReadDir(int) ([]fs.DirEntry, error) {
-	return nil, f.readErr
+func (f *fakeReadDirFile) ReadDir(limit int) ([]fs.DirEntry, error) {
+	if f.readErr != nil {
+		return nil, f.readErr
+	}
+	if limit == 1 && f.probeErr != nil {
+		return nil, f.probeErr
+	}
+	if f.cursor >= len(f.batches) {
+		return nil, io.EOF
+	}
+	batch := f.batches[f.cursor]
+	f.cursor++
+	return batch, nil
 }
 
 func TestFindNewerKernelDirectoryErrors(t *testing.T) {
@@ -376,5 +358,111 @@ func TestFindNewerKernelDirectoryErrors(t *testing.T) {
 	}
 	if _, err := findNewerKernel(bootDir, "7.1.0-46-generic"); err == nil || !strings.Contains(err.Error(), "boot close boom") {
 		t.Fatalf("expected close boot directory entries error, got %v", err)
+	}
+
+	batches := make([][]fs.DirEntry, 0, maxBootEntries/bootReadBatch+1)
+	for range maxBootEntries / bootReadBatch {
+		batch := make([]fs.DirEntry, 0, bootReadBatch)
+		for range bootReadBatch {
+			batch = append(batch, fakeDirEntry{name: "config-ignored"})
+		}
+		batches = append(batches, batch)
+	}
+	batches = append(batches, []fs.DirEntry{fakeDirEntry{name: "vmlinuz-7.1.0-99-generic"}})
+	openBootDirectory = func(*os.Root) (fs.ReadDirFile, error) {
+		return &fakeReadDirFile{batches: batches}, nil
+	}
+	if _, err := findNewerKernel(bootDir, "7.1.0-46-generic"); err != nil {
+		t.Fatalf("expected truncated listing to return without error, got %v", err)
+	}
+
+	openBootDirectory = func(*os.Root) (fs.ReadDirFile, error) {
+		return &fakeReadDirFile{batches: batches[:len(batches)-1]}, nil
+	}
+	if _, err := findNewerKernel(bootDir, "7.1.0-46-generic"); err != nil {
+		t.Fatalf("expected exact entry limit listing to return without error, got %v", err)
+	}
+
+	openBootDirectory = func(*os.Root) (fs.ReadDirFile, error) {
+		return &fakeReadDirFile{batches: batches[:len(batches)-1], probeErr: errors.New("probe boom")}, nil
+	}
+	if _, err := findNewerKernel(bootDir, "7.1.0-46-generic"); err == nil || !strings.Contains(err.Error(), "probe boom") {
+		t.Fatalf("expected probe error after entry limit, got %v", err)
+	}
+}
+
+func TestReadMarkerPackagesRejectsReplacedFile(t *testing.T) {
+	_, _, runDir := makePendingFixture(t, "7.1.0-50-generic", "", nil, nil, true, "libc6\n")
+	otherPath := filepath.Join(t.TempDir(), "other")
+	if err := os.WriteFile(otherPath, []byte("other"), 0o600); err != nil {
+		t.Fatalf("write other file: %v", err)
+	}
+	otherInfo, err := os.Stat(otherPath)
+	if err != nil {
+		t.Fatalf("stat other file: %v", err)
+	}
+	dirInfo, err := os.Stat(filepath.Dir(otherPath))
+	if err != nil {
+		t.Fatalf("stat dir: %v", err)
+	}
+
+	prevStat, prevClose := fileStat, fileClose
+	t.Cleanup(func() {
+		fileStat = prevStat
+		fileClose = prevClose
+	})
+
+	tests := []struct {
+		stat    func(*os.File) (fs.FileInfo, error)
+		closer  func(*os.File) error
+		name    string
+		wantErr string
+	}{
+		{
+			name: "stat error",
+			stat: func(*os.File) (fs.FileInfo, error) {
+				return nil, errors.New("fstat failed")
+			},
+			wantErr: "stat reboot-required.pkgs: fstat failed",
+		},
+		{
+			name: "different inode",
+			stat: func(*os.File) (fs.FileInfo, error) {
+				return otherInfo, nil
+			},
+			wantErr: "changed during read",
+		},
+		{
+			name: "non regular opened file",
+			stat: func(*os.File) (fs.FileInfo, error) {
+				return dirInfo, nil
+			},
+			wantErr: "changed during read",
+		},
+		{
+			name: "close error joined on verify failure",
+			stat: func(*os.File) (fs.FileInfo, error) {
+				return otherInfo, nil
+			},
+			closer: func(f *os.File) error {
+				return errors.Join(f.Close(), errors.New("close boom"))
+			},
+			wantErr: "close boom",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fileStat = tc.stat
+			if tc.closer != nil {
+				fileClose = tc.closer
+			} else {
+				fileClose = (*os.File).Close
+			}
+			_, _, _, gotErr := readRebootMarker(runDir)
+			if gotErr == nil || !strings.Contains(gotErr.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, gotErr)
+			}
+		})
 	}
 }

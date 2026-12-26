@@ -27,21 +27,27 @@ type PendingSettings struct {
 // retry with the same identity when delivery fails, and persist the last reported boot and kernel
 // so daemon restarts do not duplicate notifications.
 type PendingMonitor struct {
-	logger       *slog.Logger
-	inspect      func() (pendingStatus, error)
-	undelivered  *notify.Message
-	firstSeen    time.Time
-	nextAlert    time.Time
-	server       string
-	statePath    string
-	lastKernel   string
-	interval     time.Duration
-	grace        time.Duration
-	cooldown     time.Duration
-	loaded       bool
-	reported     bool
-	unknown      bool
-	savedPresent bool
+	logger            *slog.Logger
+	inspect           func() (pendingStatus, error)
+	load              func(string) (state.State, error)
+	update            func(string, func(*state.State)) error
+	undelivered       *notify.Message
+	pendingRecord     *state.PendingRebootState
+	firstSeen         time.Time
+	nextAlert         time.Time
+	server            string
+	statePath         string
+	lastKernel        string
+	undeliveredKernel string
+	interval          time.Duration
+	grace             time.Duration
+	cooldown          time.Duration
+	loaded            bool
+	loadWarned        bool
+	saveWarned        bool
+	reported          bool
+	unknown           bool
+	savedPresent      bool
 }
 
 // NewPendingMonitor creates a pending reboot monitor using settings.
@@ -49,6 +55,8 @@ func NewPendingMonitor(settings PendingSettings) *PendingMonitor {
 	return &PendingMonitor{
 		logger:    slog.Default(),
 		inspect:   defaultPendingStatus,
+		load:      state.Load,
+		update:    state.Update,
 		server:    settings.ServerName,
 		statePath: settings.StatePath,
 		interval:  settings.CheckInterval,
@@ -78,6 +86,7 @@ func (m *PendingMonitor) Check(ctx context.Context, notifier notify.Notifier, no
 		m.clear(now)
 		return
 	}
+	m.flushPendingRecord()
 	m.advanceGate(&status, now)
 	if m.undelivered == nil && (m.nextAlert.IsZero() || now.Before(m.nextAlert)) {
 		return
@@ -86,20 +95,34 @@ func (m *PendingMonitor) Check(ctx context.Context, notifier notify.Notifier, no
 }
 
 func (m *PendingMonitor) restore(bootID string, now time.Time) {
-	m.loaded = true
-	saved, err := state.Load(m.statePath)
-	if err != nil {
-		m.logger.Warn("pending reboot state is unreadable, starting fresh", "error", err)
+	if m.statePath == "" {
+		m.loaded = true
 		return
 	}
+	saved, err := m.load(m.statePath)
+	if err != nil {
+		if !m.loadWarned {
+			m.loadWarned = true
+			m.logger.Warn("pending reboot state is unreadable, starting fresh", "error", err)
+		} else {
+			m.logger.Debug("pending reboot state still cannot be loaded", "error", err)
+		}
+		return
+	}
+	m.loaded = true
+	m.loadWarned = false
 	if saved.RebootRequired == nil {
 		return
 	}
 	m.savedPresent = true
+	if m.reported {
+		return
+	}
 	if bootID == "" || saved.RebootRequired.BootID != bootID {
 		return
 	}
 	m.reported = true
+	m.firstSeen = time.Time{}
 	m.lastKernel = saved.RebootRequired.Kernel
 	if m.cooldown <= 0 {
 		m.nextAlert = time.Time{}
@@ -122,6 +145,7 @@ func (m *PendingMonitor) advanceGate(status *pendingStatus, now time.Time) {
 	if newerKernel {
 		m.reported = false
 		m.undelivered = nil
+		m.undeliveredKernel = ""
 		m.firstSeen = now
 		m.nextAlert = now.Add(m.grace)
 		m.logger.Warn("newer kernel installed while a reboot is pending", "kernel", status.installedKernel, "alert_after", m.grace)
@@ -141,12 +165,15 @@ func (m *PendingMonitor) clear(now time.Time) {
 	m.firstSeen = time.Time{}
 	m.nextAlert = time.Time{}
 	m.undelivered = nil
+	m.undeliveredKernel = ""
+	m.pendingRecord = nil
+	m.saveWarned = false
 	m.reported = false
 	m.lastKernel = ""
-	if !m.savedPresent {
+	if !m.savedPresent || m.statePath == "" {
 		return
 	}
-	err := state.Update(m.statePath, func(current *state.State) {
+	err := m.update(m.statePath, func(current *state.State) {
 		current.RebootRequired = nil
 	})
 	if err != nil {
@@ -165,46 +192,68 @@ func (m *PendingMonitor) pendingDuration(now time.Time) time.Duration {
 
 func (m *PendingMonitor) report(ctx context.Context, notifier notify.Notifier, status *pendingStatus, now time.Time) {
 	message := m.undelivered
-	if message == nil {
+	kernel := m.undeliveredKernel
+	if message == nil || status.installedKernel != kernel {
 		built := pendingRebootMessage(m.server, status, now)
 		message = &built
+		kernel = status.installedKernel
 	}
 	if err := notifier.Send(ctx, *message); err != nil {
 		m.undelivered = message
+		m.undeliveredKernel = kernel
 		m.logger.Error("the pending reboot alert cannot be delivered, it is retried at the next check", "error", err)
 		return
 	}
 
 	m.undelivered = nil
+	m.undeliveredKernel = ""
 	m.reported = true
-	m.lastKernel = status.installedKernel
+	m.lastKernel = kernel
 	if m.cooldown <= 0 {
 		m.nextAlert = time.Time{}
 	} else {
 		m.nextAlert = now.Add(m.cooldown)
 	}
-	m.logger.Warn("pending reboot reported", "kernel", status.installedKernel, "marker", status.marker)
+	m.logger.Warn("pending reboot reported", "kernel", kernel, "marker", status.marker)
 	m.persist(status, now)
 }
 
 func (m *PendingMonitor) persist(status *pendingStatus, now time.Time) {
-	if status.bootID == "" {
+	if status.bootID == "" || m.statePath == "" {
 		return
 	}
-	record := &state.PendingRebootState{
+	m.pendingRecord = &state.PendingRebootState{
 		ReportedAt: now,
 		BootID:     status.bootID,
 		Kernel:     status.installedKernel,
 		Marker:     status.marker,
 	}
-	err := state.Update(m.statePath, func(current *state.State) {
+	m.flushPendingRecord()
+}
+
+func (m *PendingMonitor) flushPendingRecord() {
+	if m.pendingRecord == nil {
+		return
+	}
+	record := m.pendingRecord
+	err := m.update(m.statePath, func(current *state.State) {
 		current.RebootRequired = record
 	})
 	if err != nil {
-		m.logger.Warn("pending reboot state cannot be persisted", "error", err)
+		if !m.saveWarned {
+			m.saveWarned = true
+			m.logger.Warn("pending reboot state cannot be persisted", "error", err)
+		} else {
+			m.logger.Debug("pending reboot state still cannot be persisted", "error", err)
+		}
 		return
 	}
+	m.pendingRecord = nil
 	m.savedPresent = true
+	if m.saveWarned {
+		m.saveWarned = false
+		m.logger.Info("pending reboot state persisted after previous write failure")
+	}
 }
 
 func (m *PendingMonitor) recordUnknown(err error) {

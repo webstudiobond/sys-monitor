@@ -95,15 +95,19 @@ func parseUptime(text string) (time.Duration, bool) {
 		return 0, false
 	}
 	whole, fraction, found := strings.Cut(fields[0], ".")
-	seconds, err := strconv.ParseInt(whole, 10, 64)
-	if err != nil || seconds < 0 || seconds > math.MaxInt64/int64(time.Second) {
+	seconds, err := strconv.ParseUint(whole, 10, 64)
+	if err != nil || seconds > math.MaxInt64/uint64(time.Second) {
 		return 0, false
 	}
 	nanos, ok := fractionNanos(fraction, found)
 	if !ok {
 		return 0, false
 	}
-	return time.Duration(seconds)*time.Second + time.Duration(nanos), true
+	base := time.Duration(seconds) * time.Second
+	if time.Duration(nanos) > time.Duration(math.MaxInt64)-base {
+		return 0, false
+	}
+	return base + time.Duration(nanos), true
 }
 
 func fractionNanos(fraction string, found bool) (uint32, bool) {
