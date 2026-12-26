@@ -103,6 +103,10 @@ func TestParseCgroupUnit(t *testing.T) {
 		want string
 	}{
 		{name: "systemd service", raw: "0::/system.slice/php8.3-fpm.service\n", want: "php8.3-fpm.service"},
+		{name: "delegated cgroup v2 subtree", raw: "0::/system.slice/pool.service/subpool/child\n", want: "pool.service"},
+		{name: "nested service picks innermost", raw: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/foo.service/worker\n", want: "foo.service"},
+		{name: "bare service suffix ignored", raw: "0::/system.slice/.service\n", want: ""},
+		{name: "docker wins under delegated service", raw: "0::/system.slice/docker.service/docker-11112222333344445555666677778888.scope\n", want: "docker:111122223333"},
 		{name: "templated service", raw: "0::/system.slice/system-postgresql.slice/postgresql@16-main.service\n", want: "postgresql@16-main.service"},
 		{name: "docker scope", raw: "0::/system.slice/docker-0123456789abcdef0123456789abcdef.scope\n", want: "docker:0123456789ab"},
 		{name: "docker cgroup v1 path", raw: "12:memory:/docker/fedcba9876543210fedcba9876543210\n", want: "docker:fedcba987654"},

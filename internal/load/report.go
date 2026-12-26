@@ -33,7 +33,7 @@ func renderReport(server string, current *snapshot) *notify.Message {
 	fmt.Fprintf(&body, "Network: In %.2f Mbps, Out %.2f Mbps\n", current.activity.netRxMbps, current.activity.netTxMbps)
 	body.WriteString(renderDiskUsages(current.disks))
 	if len(current.failed) > 0 {
-		fmt.Fprintf(&body, "\nFailed Services: %s", strings.Join(current.failed, ", "))
+		fmt.Fprintf(&body, "\nFailed Services: %s", renderFailedUnits(current.failed))
 	}
 	body.WriteString("\n\n")
 	body.WriteString(renderPressure(current.pressure))
@@ -51,6 +51,14 @@ func renderReport(server string, current *snapshot) *notify.Message {
 		Title:    "💥 High Load: " + server,
 		Body:     body.String(),
 	}
+}
+
+func renderFailedUnits(units []string) string {
+	escaped := make([]string, 0, len(units))
+	for _, unit := range units {
+		escaped = append(escaped, printable.Text(unit))
+	}
+	return strings.Join(escaped, ", ")
 }
 
 func renderDiskUsages(disks []diskUsage) string {

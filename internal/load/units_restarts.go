@@ -64,15 +64,18 @@ func (t *restartTracker) observe(unit string, count uint64, ok bool, now time.Ti
 		st.initialized = true
 		return 0, false
 	}
+	st.prune(now, t.window)
 	switch {
 	case count < st.lastCount:
 		st.lastCount = count
+		if count > 0 {
+			st.recordSample(now, count, t.window)
+		}
 	case count > st.lastCount:
 		delta := count - st.lastCount
 		st.lastCount = count
-		st.recordSample(now, delta)
+		st.recordSample(now, delta, t.window)
 	}
-	st.prune(now, t.window)
 	recent = st.sumSamples()
 	if recent == 0 {
 		if st.inLoop {
@@ -111,10 +114,17 @@ func (t *restartTracker) stateFor(unit string) *unitRestartState {
 	return st
 }
 
-func (st *unitRestartState) recordSample(at time.Time, delta uint64) {
+func (st *unitRestartState) recordSample(at time.Time, delta uint64, window time.Duration) {
+	if n := len(st.samples); n > 0 {
+		bucket := max(window/maxRestartSamples, 0)
+		if at.Sub(st.samples[n-1].at) < bucket {
+			st.samples[n-1].count = saturatingAdd(st.samples[n-1].count, delta)
+			return
+		}
+	}
 	if len(st.samples) >= maxRestartSamples {
 		st.samples[0] = restartSample{
-			at:    st.samples[1].at,
+			at:    st.samples[0].at,
 			count: saturatingAdd(st.samples[0].count, st.samples[1].count),
 		}
 		st.samples = append(st.samples[:1], st.samples[2:]...)

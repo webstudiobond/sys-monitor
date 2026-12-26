@@ -147,11 +147,17 @@ func TestUnitMonitorHandlesWindowExpiryResetAndNonServices(t *testing.T) {
 
 	tracker.observe("worker.service", 5, true, now)
 	tracker.observe("worker.service", 7, true, now.Add(time.Minute))
-	if recent, alert := tracker.observe("worker.service", 1, true, now.Add(2*time.Minute)); alert || recent != 2 {
-		t.Fatalf("expected counter reset without false alert, got recent=%d alert=%v", recent, alert)
+	if recent, alert := tracker.observe("worker.service", 0, true, now.Add(2*time.Minute)); alert || recent != 2 {
+		t.Fatalf("expected clean reset to keep prior count without alert, got recent=%d alert=%v", recent, alert)
 	}
-	if recent, alert := tracker.observe("worker.service", 2, true, now.Add(20*time.Minute)); alert || recent != 1 {
+	if recent, alert := tracker.observe("worker.service", 2, true, now.Add(20*time.Minute)); alert || recent != 2 {
 		t.Fatalf("expected expired restarts to drop out of window, got recent=%d alert=%v", recent, alert)
+	}
+
+	tracker.observe("crash.service", 5, true, now)
+	tracker.observe("crash.service", 7, true, now.Add(time.Minute))
+	if recent, alert := tracker.observe("crash.service", 1, true, now.Add(2*time.Minute)); !alert || recent != 3 {
+		t.Fatalf("expected post-reset restart to count toward threshold, got recent=%d alert=%v", recent, alert)
 	}
 
 	disabled := newRestartTracker(testRestartConfig("off.service", false).Restarts, 1)
@@ -201,10 +207,13 @@ func TestRestartSampleCapAndSaturatingAdd(t *testing.T) {
 	st := &unitRestartState{}
 	base := time.Date(2026, time.December, 23, 6, 0, 0, 0, time.UTC)
 	for i := range maxRestartSamples + 10 {
-		st.recordSample(base.Add(time.Duration(i)*time.Second), 1)
+		st.recordSample(base.Add(time.Duration(i)*time.Second), 1, 0)
 	}
 	if len(st.samples) != maxRestartSamples {
 		t.Fatalf("expected sample cap %d, got %d", maxRestartSamples, len(st.samples))
+	}
+	if !st.samples[0].at.Equal(base) {
+		t.Fatalf("expected cap merge to keep oldest timestamp %s, got %s", base, st.samples[0].at)
 	}
 	if got := st.sumSamples(); got != maxRestartSamples+10 {
 		t.Fatalf("expected preserved total %d, got %d", maxRestartSamples+10, got)
@@ -217,5 +226,46 @@ func TestRestartSampleCapAndSaturatingAdd(t *testing.T) {
 	}
 	if count, ok := parseRestartCount(""); ok || count != 0 {
 		t.Fatalf("expected empty NRestarts ignored, got %d %v", count, ok)
+	}
+}
+
+func TestRestartTrackerPrunesBucketsAndHandlesClockJump(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.UnitRestartsConfig{
+		Enabled:   true,
+		Threshold: 3,
+		Window:    24 * time.Hour,
+		Cooldown:  time.Hour,
+	}
+	tracker := newRestartTracker(cfg, 2)
+	base := time.Date(2026, time.December, 23, 7, 0, 0, 0, time.UTC)
+
+	tracker.observe("long.service", 0, true, base)
+	var recent uint64
+	for minute := 1; minute <= 30*60; minute++ {
+		recent, _ = tracker.observe("long.service", uint64(minute), true, base.Add(time.Duration(minute)*time.Minute))
+	}
+	st := tracker.units["long.service"]
+	if len(st.samples) > maxRestartSamples {
+		t.Fatalf("expected bucketed samples <= %d, got %d", maxRestartSamples, len(st.samples))
+	}
+	if recent < 1430 || recent > 1460 {
+		t.Fatalf("expected ~1440 restarts retained for 24h window, got %d", recent)
+	}
+
+	jump := &unitRestartState{}
+	jump.recordSample(base, 2, time.Hour)
+	jump.recordSample(base.Add(-5*time.Minute), 3, time.Hour)
+	if len(jump.samples) != 1 || jump.samples[0].count != 5 || !jump.samples[0].at.Equal(base) {
+		t.Fatalf("expected backward clock jump to coalesce into last sample, got %+v", jump.samples)
+	}
+
+	pruned := newRestartTracker(testRestartConfig("prune.service", true).Restarts, 1)
+	pruned.observe("prune.service", 0, true, base)
+	pruned.observe("prune.service", 2, true, base.Add(time.Minute))
+	got, alert := pruned.observe("prune.service", 3, true, base.Add(20*time.Minute))
+	if alert || got != 1 {
+		t.Fatalf("expected expired restarts pruned before recording new sample, got recent=%d alert=%v", got, alert)
 	}
 }

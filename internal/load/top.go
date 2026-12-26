@@ -286,8 +286,10 @@ func unitFromCgroupPath(path string) (unit string, isDocker bool) {
 			return "docker:" + segments[index+1][:dockerShortIDLen], true
 		}
 	}
-	if len(segments) > 0 && strings.HasSuffix(segments[len(segments)-1], ".service") {
-		return segments[len(segments)-1], false
+	for _, segment := range slices.Backward(segments) {
+		if len(segment) > len(".service") && strings.HasSuffix(segment, ".service") {
+			return segment, false
+		}
 	}
 	return "", false
 }

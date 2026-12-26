@@ -24,7 +24,7 @@ func failedUnits(ctx context.Context, runner cmdexec.Runner) ([]string, error) {
 func parseFailedUnits(output []byte) []string {
 	var units []string
 	for line := range strings.SplitSeq(string(output), "\n") {
-		fields := strings.Fields(strings.TrimPrefix(line, "●"))
+		fields := strings.Fields(strings.TrimPrefix(strings.TrimSpace(line), "●"))
 		if len(fields) == 0 {
 			continue
 		}

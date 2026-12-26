@@ -98,6 +98,7 @@ func TestUsageFromStatfs(t *testing.T) {
 		{name: "free above the block count", stats: statfsCounts{blockSize: 4096, blocks: 10, free: 15, avail: 786432}, free: "3.00", usedPct: 0},
 		{name: "negative block size", stats: statfsCounts{blockSize: -4096, blocks: 100, free: 40, avail: 40}, free: "0.00", usedPct: 60},
 		{name: "empty filesystem", stats: statfsCounts{}, free: "0.00", usedPct: 0},
+		{name: "overflowing counters stay accurate", stats: statfsCounts{blocks: 1 << 63, free: 0, avail: 1 << 63, blockSize: 1}, free: "8589934592.00", usedPct: 50},
 		{
 			name:        "inode usage rounds up",
 			stats:       statfsCounts{blockSize: 4096, blocks: 2621440, free: 1310720, avail: 1310720, files: 2000000, ffree: 186000},

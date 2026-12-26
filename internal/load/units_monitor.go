@@ -14,15 +14,12 @@ import (
 	"github.com/webstudiobond/sys-monitor/internal/cmdexec"
 	"github.com/webstudiobond/sys-monitor/internal/config"
 	"github.com/webstudiobond/sys-monitor/internal/notify"
-	"github.com/webstudiobond/sys-monitor/internal/printable"
 	"github.com/webstudiobond/sys-monitor/internal/state"
 )
 
 const (
 	unitCommandTimeout = 10 * time.Second
 	unitLogLines       = "10"
-	maxUnitLogBytes    = 1500
-	maxUnitLineBytes   = 300
 	minInvocationIDLen = 16
 	maxInvocationIDLen = 64
 	unitShowProperties = "LoadState,ActiveState,SubState,Result,ExecMainStatus,InvocationID,StateChangeTimestamp,NRestarts"
@@ -69,16 +66,19 @@ func validateWatchedUnits(ctx context.Context, runner cmdexec.Runner, units []st
 
 // UnitMonitor polls configured systemd units and sends deduplicated failure alerts with journal context.
 type UnitMonitor struct {
-	runner    cmdexec.Runner
-	reported  map[string]string
-	watchSet  map[string]struct{}
-	restarts  *restartTracker
-	server    string
-	statePath string
-	units     []string
-	interval  time.Duration
-	loaded    bool
-	dirty     bool
+	runner     cmdexec.Runner
+	load       func(string) (state.State, error)
+	persist    func(string, func(*state.State)) error
+	reported   map[string]string
+	watchSet   map[string]struct{}
+	restarts   *restartTracker
+	server     string
+	statePath  string
+	units      []string
+	interval   time.Duration
+	loaded     bool
+	loadWarned bool
+	dirty      bool
 }
 
 // NewUnitMonitor creates a monitor that watches settings.Watch units and persists reported failures to statePath.
@@ -90,6 +90,8 @@ func NewUnitMonitor(runner cmdexec.Runner, settings config.UnitsConfig, serverNa
 	}
 	return &UnitMonitor{
 		runner:    runner,
+		load:      state.Load,
+		persist:   state.Update,
 		reported:  make(map[string]string),
 		watchSet:  watchSet,
 		restarts:  newRestartTracker(settings.Restarts, len(units)),
@@ -171,17 +173,27 @@ func (m *UnitMonitor) ensureLoaded() {
 	if m.loaded {
 		return
 	}
-	m.loaded = true
 	if m.statePath == "" {
+		m.loaded = true
 		return
 	}
-	saved, err := state.Load(m.statePath)
+	saved, err := m.load(m.statePath)
 	if err != nil {
-		slog.Warn("watched unit state could not be loaded", "error", err)
+		if !m.loadWarned {
+			m.loadWarned = true
+			slog.Warn("watched unit state could not be loaded", "error", err)
+		} else {
+			slog.Debug("watched unit state still cannot be loaded", "error", err)
+		}
 		return
 	}
+	m.loaded = true
+	m.loadWarned = false
 	for unit, key := range saved.FailedUnits {
-		if _, watched := m.watchSet[unit]; watched && key != "" {
+		if _, watched := m.watchSet[unit]; !watched || key == "" {
+			continue
+		}
+		if _, exists := m.reported[unit]; !exists {
 			m.reported[unit] = key
 		}
 	}
@@ -195,14 +207,21 @@ func (m *UnitMonitor) persistIfDirty(dirty bool) {
 	if len(snapshot) == 0 {
 		snapshot = nil
 	}
-	if err := state.Update(m.statePath, func(current *state.State) {
+	if err := m.persist(m.statePath, func(current *state.State) {
 		current.FailedUnits = snapshot
 	}); err != nil {
-		slog.Error("watched unit state cannot be saved", "error", err)
-		m.dirty = true
+		if !m.dirty {
+			m.dirty = true
+			slog.Error("watched unit state cannot be saved", "error", err)
+		} else {
+			slog.Debug("watched unit state still cannot be saved", "error", err)
+		}
 		return
 	}
-	m.dirty = false
+	if m.dirty {
+		m.dirty = false
+		slog.Info("watched unit state saved after previous write failure")
+	}
 }
 
 func (m *UnitMonitor) inspectUnit(ctx context.Context, unit string) (unitStatus, error) {
@@ -317,67 +336,4 @@ func isValidInvocationID(id string) bool {
 		}
 	}
 	return hasNonZero
-}
-
-func sanitizeUnitLogs(output []byte) string {
-	lineLimit := min(maxUnitLineBytes, maxUnitLogBytes)
-	var body strings.Builder
-	for rawLine := range strings.SplitSeq(string(output), "\n") {
-		trimmed := strings.TrimRight(rawLine, "\r")
-		if strings.TrimSpace(trimmed) == "" {
-			continue
-		}
-		clean := printable.Clip(trimmed, lineLimit)
-		if body.Len() > 0 {
-			if body.Len()+1+len(clean) > maxUnitLogBytes {
-				break
-			}
-			body.WriteByte('\n')
-		}
-		body.WriteString(clean)
-	}
-	return body.String()
-}
-
-func formatUnitState(status *unitStatus) string {
-	stateText := printable.Text(status.activeState)
-	if status.subState != "" {
-		stateText += " (" + printable.Text(status.subState) + ")"
-	}
-	return stateText
-}
-
-func formatUnitResult(status *unitStatus, fallback string) string {
-	resultText := printable.Text(status.result)
-	if resultText == "" {
-		resultText = fallback
-	}
-	if status.execMainStatus != "" && status.execMainStatus != "0" {
-		resultText += ", exit code " + printable.Text(status.execMainStatus)
-	}
-	return resultText
-}
-
-func appendUnitLogs(body *strings.Builder, logs string) {
-	if logs == "" {
-		return
-	}
-	body.WriteString("\n\nRecent Logs:\n")
-	body.WriteString(logs)
-}
-
-func unitFailedMessage(server string, status *unitStatus, logs string, now time.Time) notify.Message {
-	var body strings.Builder
-	fmt.Fprintf(&body, "Time: %s\nUnit: %s\nState: %s\nResult: %s",
-		now.Format(time.DateTime), printable.Text(status.unit), formatUnitState(status), formatUnitResult(status, "unknown"))
-	if status.stateChangeTimestamp != "" {
-		fmt.Fprintf(&body, "\nFailed At: %s", printable.Text(status.stateChangeTimestamp))
-	}
-	appendUnitLogs(&body, logs)
-
-	return notify.Message{
-		Category: notify.CategoryUnits,
-		Title:    "🚨 Unit Failed: " + server,
-		Body:     body.String(),
-	}
 }

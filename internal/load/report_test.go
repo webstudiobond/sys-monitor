@@ -1,6 +1,7 @@
 package load
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -36,6 +37,11 @@ FS /: unknown
 	wantWithProcs := want + "\n\nTop Processes:\n1. 45.2% CPU | 100M (2.5%) | www-data | caddy.service (pid 42)\n\nSelf-Diagnostics:\nsys-monitor: 2.0% CPU | 11M (0.1%) | pid 99"
 	if withProcs.Body != wantWithProcs {
 		t.Fatalf("unexpected report with processes:\n%s", withProcs.Body)
+	}
+
+	withFailed := renderReport("srv", &snapshot{at: at, failed: []string{"bad\u202e\n.service"}})
+	if !strings.Contains(withFailed.Body, "Failed Services: bad\\u202e\\x0a.service\n") {
+		t.Fatalf("expected failed unit names to be escaped, got:\n%s", withFailed.Body)
 	}
 }
 

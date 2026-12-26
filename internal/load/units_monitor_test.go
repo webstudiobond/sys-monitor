@@ -456,60 +456,70 @@ func TestIsValidInvocationID(t *testing.T) {
 	}
 }
 
-func TestUnitFailedMessage(t *testing.T) {
-	t.Parallel()
+func TestUnitMonitorRetriesTransientLoadAndPersist(t *testing.T) {
+	logs := useRecordedLog(t)
 
-	at := time.Date(2026, time.July, 10, 9, 6, 0, 0, time.UTC)
-	tests := []struct {
-		name     string
-		unit     string
-		subState string
-		result   string
-		exit     string
-		failedAt string
-		logs     string
-		want     string
-	}{
-		{
-			name: "missing result without logs",
-			unit: "silent.service",
-			want: "Time: 2026-07-10 09:06:00\nUnit: silent.service\nState: failed\nResult: unknown",
-		},
-		{
-			name:     "full status with logs",
-			unit:     "job.service",
-			subState: "failed",
-			result:   "exit-code",
-			exit:     "3",
-			failedAt: "Fri 2026-07-10 09:05:00 UTC",
-			logs:     "first line\nsecond line",
-			want:     "Time: 2026-07-10 09:06:00\nUnit: job.service\nState: failed (failed)\nResult: exit-code, exit code 3\nFailed At: Fri 2026-07-10 09:05:00 UTC\n\nRecent Logs:\nfirst line\nsecond line",
-		},
-		{
-			name:   "zero exit code is omitted",
-			unit:   "clean.service",
-			result: "success",
-			exit:   "0",
-			want:   "Time: 2026-07-10 09:06:00\nUnit: clean.service\nState: failed\nResult: success",
+	watch := []string{"transient-a.service", "transient-b.service"}
+	runner := &unitRunnerStub{
+		showOut: map[string]string{
+			watch[0]: "LoadState=loaded\nActiveState=failed\nSubState=failed\nResult=exit-code\nInvocationID=12121212121212121212121212121212\n",
+			watch[1]: "LoadState=loaded\nActiveState=active\nSubState=running\nResult=success\n",
 		},
 	}
+	monitor := NewUnitMonitor(runner, config.UnitsConfig{
+		Watch: watch,
+	}, "srv.example.org", filepath.Join(t.TempDir(), "state.json"))
 
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+	saved := state.State{
+		FailedUnits: map[string]string{
+			watch[0]:            "99999999999999999999999999999999",
+			watch[1]:            "34343434343434343434343434343434",
+			"unwatched.service": "56565656565656565656565656565656",
+		},
+	}
+	loadErr := errors.New("temporary read failure")
+	persistErr := errors.New("temporary write failure")
+	monitor.load = func(string) (state.State, error) {
+		return saved, loadErr
+	}
+	monitor.persist = func(_ string, mutate func(*state.State)) error {
+		if persistErr != nil {
+			return persistErr
+		}
+		mutate(&saved)
+		return nil
+	}
 
-			status := unitStatus{
-				unit:                 tc.unit,
-				activeState:          "failed",
-				subState:             tc.subState,
-				result:               tc.result,
-				execMainStatus:       tc.exit,
-				stateChangeTimestamp: tc.failedAt,
-			}
-			got := unitFailedMessage("srv.example.org", &status, tc.logs, at)
-			if got.Category != notify.CategoryUnits || got.Title != "🚨 Unit Failed: srv.example.org" || got.Body != tc.want {
-				t.Fatalf("unexpected message %q:\n%s\nwant:\n%s", got.Title, got.Body, tc.want)
-			}
-		})
+	sink := &recordedNotifier{}
+	now := time.Date(2026, time.July, 10, 11, 0, 0, 0, time.UTC)
+	monitor.Check(t.Context(), sink, now)
+	monitor.Check(t.Context(), sink, now.Add(time.Minute))
+	if monitor.loaded || !monitor.dirty || len(sink.msgs) != 1 {
+		t.Fatalf("expected unloaded dirty state after single alert, got loaded=%v dirty=%v msgs=%d", monitor.loaded, monitor.dirty, len(sink.msgs))
+	}
+	if got := strings.Count(logs.String(), "watched unit state could not be loaded"); got != 1 {
+		t.Fatalf("expected a single warn log for repeated load errors, got %d in %q", got, logs.String())
+	}
+	if got := strings.Count(logs.String(), "watched unit state cannot be saved"); got != 1 {
+		t.Fatalf("expected a single error log for repeated save errors, got %d in %q", got, logs.String())
+	}
+
+	loadErr = nil
+	persistErr = nil
+	runner.showOut[watch[1]] = "LoadState=loaded\nActiveState=failed\nSubState=failed\nResult=exit-code\nInvocationID=34343434343434343434343434343434\n"
+	monitor.Check(t.Context(), sink, now.Add(2*time.Minute))
+	if !monitor.loaded || monitor.dirty {
+		t.Fatalf("expected monitor to load and clear dirty state, got loaded=%v dirty=%v", monitor.loaded, monitor.dirty)
+	}
+	if len(sink.msgs) != 1 {
+		t.Fatalf("expected saved failure key to suppress duplicate alert for %s, got %+v", watch[1], sink.msgs)
+	}
+	if len(saved.FailedUnits) != 2 ||
+		saved.FailedUnits[watch[0]] != "12121212121212121212121212121212" ||
+		saved.FailedUnits[watch[1]] != "34343434343434343434343434343434" {
+		t.Fatalf("expected flushed state to union observed and saved failures, got %+v", saved.FailedUnits)
+	}
+	if !strings.Contains(logs.String(), "watched unit state saved after previous write failure") {
+		t.Fatalf("expected recovery info log after save succeeds, got %q", logs.String())
 	}
 }

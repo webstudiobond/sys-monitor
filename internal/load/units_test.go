@@ -16,8 +16,11 @@ func TestParseFailedUnits(t *testing.T) {
 	if want := []string{"alpha.service", "beta.socket"}; !slices.Equal(units, want) {
 		t.Fatalf("expected %v, got %v", want, units)
 	}
-	if got := parseFailedUnits([]byte("\n malformed line without unit\n●\n")); len(got) != 0 {
+	if got := parseFailedUnits([]byte("\n malformed line without unit\n●\n   ●   \n")); len(got) != 0 {
 		t.Fatalf("expected failed unit names only, got %v", got)
+	}
+	if got := parseFailedUnits([]byte("  ● gamma.service loaded failed failed Gamma API\n")); !slices.Equal(got, []string{"gamma.service"}) {
+		t.Fatalf("expected unit with leading spaces before bullet, got %v", got)
 	}
 	if got := parseFailedUnits(nil); len(got) != 0 {
 		t.Fatalf("expected no units for an empty listing, got %v", got)

@@ -58,7 +58,7 @@ func usageFromStatfs(path string, stats statfsCounts) diskUsage {
 		freeGB:  float64(stats.avail) * float64(blockSize) / bytesPerGB,
 		totalGB: float64(stats.blocks) * float64(blockSize) / bytesPerGB,
 		known:   true,
-		usedPct: usagePercentage(used, used+stats.avail),
+		usedPct: usagePercentage(float64(used), float64(used)+float64(stats.avail)),
 	}
 	usage.inodesUsedPct, usage.inodesKnown = inodeUsage(stats)
 	if usage.inodesKnown {
@@ -67,18 +67,18 @@ func usageFromStatfs(path string, stats statfsCounts) diskUsage {
 	return usage
 }
 
-func usagePercentage(used, total uint64) int {
-	if total == 0 {
+func usagePercentage(used, total float64) int {
+	if total <= 0 {
 		return 0
 	}
-	return min(100, int(math.Ceil(float64(used)/float64(total)*100)))
+	return min(100, int(math.Ceil(used/total*100)))
 }
 
 func inodeUsage(stats statfsCounts) (int, bool) {
 	if stats.files == 0 {
 		return 0, false
 	}
-	return usagePercentage(counterDelta(stats.ffree, stats.files), stats.files), true
+	return usagePercentage(float64(counterDelta(stats.ffree, stats.files)), float64(stats.files)), true
 }
 
 func formatInodeCount(count uint64) string {
