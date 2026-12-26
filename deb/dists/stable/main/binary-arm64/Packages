@@ -134,3 +134,20 @@ Priority: optional
 Homepage: https://github.com/webstudiobond/sys-monitor
 Description: SSH login and high load monitor with Telegram, Matrix, and ntfy notifications
 
+Package: sys-monitor
+Version: 0.8.0
+Architecture: arm64
+Maintainer: underhax <https://github.com/underhax>
+Installed-Size: 7430
+Pre-Depends: passwd
+Depends: systemd, passwd, ca-certificates
+Filename: pool/main/sys-monitor_0.8.0_arm64.deb
+Size: 3156936
+MD5sum: b08a11329412165ba44f20b69ae41db5
+SHA1: 7a578b1379d3749a4ccadc53240f8b8709752b40
+SHA256: e69ce0c969f7221ac26f17e991002c0bff348123e18a340f1c8732087dce94f4
+Section: admin
+Priority: optional
+Homepage: https://github.com/webstudiobond/sys-monitor
+Description: SSH login and high load monitor with Telegram, Matrix, and ntfy notifications
+
