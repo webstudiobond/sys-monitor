@@ -10,9 +10,13 @@ import (
 
 	"github.com/webstudiobond/sys-monitor/internal/config"
 	"github.com/webstudiobond/sys-monitor/internal/notify"
+	"github.com/webstudiobond/sys-monitor/internal/printable"
 )
 
-const criticalDiskPct = 98
+const (
+	criticalDiskPct           = 98
+	diskRecoveryHysteresisPct = 2
+)
 
 // DiskMonitor checks configured filesystem mounts and sends deduplicated low-space and low-inode alerts.
 type DiskMonitor struct {
@@ -117,6 +121,13 @@ func (r diskResource) exceeded() bool {
 	return r.threshold > 0 && r.pct >= r.threshold
 }
 
+func (r diskResource) recovered() bool {
+	if r.threshold <= 0 {
+		return true
+	}
+	return r.pct <= max(0, r.threshold-diskRecoveryHysteresisPct)
+}
+
 func (r diskResource) escalates(alertedPct, escalationStep int) bool {
 	if !r.exceeded() {
 		return false
@@ -127,7 +138,7 @@ func (r diskResource) escalates(alertedPct, escalationStep int) bool {
 	if r.pct >= criticalDiskPct && r.pct > alertedPct {
 		return true
 	}
-	return r.pct >= alertedPct+escalationStep
+	return escalationStep > 0 && r.pct >= alertedPct+escalationStep
 }
 
 func (g *diskAlertGate) allow(space, inodes diskResource, now time.Time) bool {
@@ -148,10 +159,10 @@ func (g *diskAlertGate) recordSent(space, inodes diskResource, now time.Time) {
 }
 
 func (g *diskAlertGate) recordRecovery(space, inodes diskResource) {
-	if !space.exceeded() {
+	if space.recovered() {
 		g.spaceAlertedPct = 0
 	}
-	if !inodes.exceeded() {
+	if inodes.recovered() {
 		g.inodesAlertedPct = 0
 	}
 	if g.spaceAlertedPct == 0 && g.inodesAlertedPct == 0 {
@@ -189,7 +200,7 @@ func lowDiskMessage(server string, usage diskUsage, space, inodes diskResource, 
 	}
 
 	var body strings.Builder
-	fmt.Fprintf(&body, "Time: %s\nMount: %s\n", at.Format(time.DateTime), usage.path)
+	fmt.Fprintf(&body, "Time: %s\nMount: %s\n", at.Format(time.DateTime), printable.Text(usage.path))
 	if spaceAlert {
 		fmt.Fprintf(&body, "Usage: %d%% (threshold: %d%%)\n", usage.usedPct, space.threshold)
 	}

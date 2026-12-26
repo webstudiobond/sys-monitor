@@ -161,3 +161,82 @@ func TestUnderPath(t *testing.T) {
 		}
 	}
 }
+
+func TestHiddenBySandboxDetectsAncestorsAndPrivateTmp(t *testing.T) {
+	t.Parallel()
+
+	homeDir := inaccessiblePrefixes[0]
+	userDir := inaccessiblePrefixes[2]
+	tmpDir := privateTmpPaths[0]
+	varTmpDir := privateTmpPaths[1]
+
+	mounts := map[string]mountEntry{
+		"/":            {root: "/"},
+		userDir:        {root: inaccessibleRoot + "dir"},
+		userDir + "/0": {root: "/"},
+		homeDir:        {root: inaccessibleRoot + "dir"},
+		tmpDir:         {root: "/systemd-private-abc123-sys-monitor.service-xyz789/tmp"},
+		varTmpDir:      {root: "/var/tmp/systemd-private-abc123-sys-monitor.service-xyz789/tmp"},
+		"/mnt/work":    {root: "/systemd-private-abc123-other.service-xyz789/tmp"},
+	}
+
+	tests := []struct {
+		target   string
+		want     bool
+		validate bool
+	}{
+		{target: "/", want: false},
+		{target: ".", want: false},
+		{target: userDir, want: true},
+		{target: userDir + "/0", want: true, validate: true},
+		{target: homeDir + "/data", want: true},
+		{target: tmpDir, want: true, validate: true},
+		{target: varTmpDir, want: true},
+		{target: varTmpDir + "/spool", want: true},
+		{target: "/mnt/work", want: false, validate: true},
+	}
+
+	for _, tc := range tests {
+		if got := hiddenBySandbox(tc.target, mounts); got != tc.want {
+			t.Fatalf("hiddenBySandbox(%q) = %v, want %v", tc.target, got, tc.want)
+		}
+		if !tc.validate {
+			continue
+		}
+		err := validateMountPoints([]string{tc.target}, mounts)
+		if tc.want && (err == nil || !strings.Contains(err.Error(), "hidden by the systemd sandbox")) {
+			t.Fatalf("validateMountPoints(%q) = %v, want sandbox placeholder error", tc.target, err)
+		}
+		if !tc.want && err != nil {
+			t.Fatalf("validateMountPoints(%q) = %v, want nil", tc.target, err)
+		}
+	}
+
+	exposed := map[string]mountEntry{
+		tmpDir:    {root: "/"},
+		varTmpDir: {root: varTmpDir},
+	}
+	for _, target := range privateTmpPaths {
+		if hiddenBySandbox(target, exposed) {
+			t.Fatalf("expected exposed %q not to be treated as a PrivateTmp placeholder", target)
+		}
+	}
+}
+
+func TestHiddenMountPointsIncludesOccludedAndUnlistedChildren(t *testing.T) {
+	info := strings.Join([]string{
+		"32 24 253:0 / / rw,relatime shared:1 - xfs /dev/vdb1 rw",
+		"33 24 0:30 /systemd/inaccessible/dir /run/user ro,nosuid,nodev,noexec shared:2 - devtmpfs none ro",
+		"34 33 0:31 / /run/user/100 rw,nosuid,nodev shared:3 - devtmpfs none rw",
+		"35 24 0:32 /systemd/inaccessible/dir /home ro,nosuid,nodev,noexec shared:4 - devtmpfs none ro",
+		"36 24 253:0 /systemd-private-1234-sys-monitor.service-abcd/tmp /tmp rw,relatime shared:5 - xfs /dev/vdb1 rw",
+	}, "\n")
+	useMountInfoDir(t, mountInfoDirWith(t, info), true)
+
+	want := []string{inaccessiblePrefixes[2] + "/100", inaccessiblePrefixes[0] + "/archive", privateTmpPaths[0]}
+	targets := slices.Concat([]string{"/"}, want, []string{"/srv/visible"})
+	hidden, err := HiddenMountPoints(targets)
+	if err != nil || !slices.Equal(hidden, want) {
+		t.Fatalf("HiddenMountPoints() = (%q, %v), want (%q, nil)", hidden, err, want)
+	}
+}

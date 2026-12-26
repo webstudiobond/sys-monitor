@@ -67,6 +67,9 @@ func TestRenderDiskUsage(t *testing.T) {
 	if multi != "FS /: 10.00 GB free (50% used)\nFS /data: 20.00 GB free (25% used)" {
 		t.Fatalf("unexpected multi-mount output: %q", multi)
 	}
+	if got := renderDiskUsage(diskUsage{path: "/mnt/a\u202eb\nc", freeGB: 1, known: true, usedPct: 5}); got != "FS /mnt/a\\u202eb\\x0ac: 1.00 GB free (5% used)" {
+		t.Fatalf("expected control and bidi characters in mount path to be escaped, got %q", got)
+	}
 }
 
 func TestRenderPressure(t *testing.T) {

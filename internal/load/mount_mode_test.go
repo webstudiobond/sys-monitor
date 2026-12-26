@@ -88,8 +88,11 @@ func newModesRig(t *testing.T, mounts ...config.DiskMountConfig) *modesRig {
 	}
 	r.monitor.persist = func(_ string, mutate func(*state.State)) error {
 		r.persists++
+		if r.persistErr != nil {
+			return r.persistErr
+		}
 		mutate(&r.saved)
-		return r.persistErr
+		return nil
 	}
 	return r
 }
@@ -519,5 +522,133 @@ func TestReadOnlyMessageSanitisesTheMountDetails(t *testing.T) {
 	if !strings.Contains(cut.Body, "Filesystem: f2fs on "+strings.Repeat("s", maxSourceBytes)) ||
 		!strings.Contains(cut.Body, "\nOptions: "+strings.Repeat("o", maxOptionsBytes)+"\nState: read-only when first observed") {
 		t.Fatalf("expected the device and the options to be cut, got %q", cut.Body)
+	}
+
+	bidi := readOnlyMessage("srv", "/mnt/a\u202eb\nc", mountEntry{fsType: "xfs", superOptions: "ro"}, modeStartedAt, time.Time{})
+	if !strings.Contains(bidi.Body, "Mount: /mnt/a\\u202eb\\x0ac\n") {
+		t.Fatalf("expected mount path control and bidi characters to be escaped, got %q", bidi.Body)
+	}
+}
+
+func TestMountModesContinuesProcessingOtherMountsAfterSendFailure(t *testing.T) {
+	logs := useRecordedLog(t)
+
+	r := newModesRig(t, modeMount(1), modeMount(2), modeMount(3))
+	r.saved.ReadOnlyMounts = []string{modePath(2)}
+	r.entries = map[string]mountEntry{
+		modePath(1): readonlyEntry(1),
+		modePath(2): readonlyEntry(2),
+		modePath(3): writableEntry(3),
+	}
+	r.checkAt(t, 0)
+	if r.sink.calls != 1 {
+		t.Fatalf("expected initial alert for mount 1, got %d calls", r.sink.calls)
+	}
+
+	r.sink.err = errors.New("channel offline")
+	r.entries[modePath(1)] = writableEntry(1)
+	r.checkAt(t, modeInterval)
+	r.entries[modePath(1)] = readonlyEntry(1)
+	r.entries[modePath(2)] = writableEntry(2)
+	r.entries[modePath(3)] = readonlyEntry(3)
+	r.checkAt(t, 2*modeInterval)
+
+	if r.sink.calls != 2 {
+		t.Fatalf("expected only mount 1 to attempt delivery while mount 3 stays blocked in the same pass, got %d calls", r.sink.calls)
+	}
+	if !strings.Contains(logs.String(), "filesystem is writable again") {
+		t.Fatalf("expected mount 2 recovery to be logged in the same pass after mount 1 failed, got %q", logs.String())
+	}
+
+	r.sink.err = nil
+	r.entries[modePath(1)] = writableEntry(1)
+	r.checkAt(t, 2*modeInterval+10*time.Second)
+	if r.monitor.attempts != 0 || !r.monitor.retryAt.IsZero() {
+		t.Fatalf("expected empty undelivered queue to reset backoff, got attempts=%d retryAt=%s", r.monitor.attempts, r.monitor.retryAt)
+	}
+	if r.sink.calls != 3 || !strings.Contains(r.sink.msgs[len(r.sink.msgs)-1].Body, "Mount: "+modePath(3)+"\n") {
+		t.Fatalf("expected mount 3 to send immediately inside mount 1 backoff window after reset, got calls=%d msgs=%+v", r.sink.calls, r.sink.msgs)
+	}
+}
+
+func TestMountModesRetriesDirtySaveAndLogsTransitions(t *testing.T) {
+	logs := useRecordedLog(t)
+
+	r := newModesRig(t, modeMount(1))
+	r.persistErr = errors.New("disk full")
+	r.entries = map[string]mountEntry{modePath(1): readonlyEntry(1)}
+	r.checkAt(t, 0)
+	r.checkAt(t, modeInterval)
+
+	if !r.monitor.dirty || r.persists != 2 {
+		t.Fatalf("expected dirty save to retry on next check, got dirty=%v persists=%d", r.monitor.dirty, r.persists)
+	}
+	if got := strings.Count(logs.String(), "read-only mounts cannot be saved"); got != 1 {
+		t.Fatalf("expected a single warn log for repeated save failures, got %d in %q", got, logs.String())
+	}
+
+	r.persistErr = nil
+	r.checkAt(t, 2*modeInterval)
+	if r.monitor.dirty || r.persists != 3 {
+		t.Fatalf("expected dirty save to clear on success, got dirty=%v persists=%d", r.monitor.dirty, r.persists)
+	}
+	if !strings.Contains(logs.String(), "read-only mounts saved after previous write failure") {
+		t.Fatalf("expected recovery info log after save succeeds, got %q", logs.String())
+	}
+}
+
+func TestMountModesRetriesTransientLoadAndUnionsSavedMounts(t *testing.T) {
+	logs := useRecordedLog(t)
+
+	r := newModesRig(t, modeMount(1), modeMount(2))
+	r.loadErr = errors.New("temporary read error")
+	r.persistErr = errors.New("temporary write error")
+	r.saved.ReadOnlyMounts = []string{modePath(2)}
+	r.entries = map[string]mountEntry{modePath(1): readonlyEntry(1)}
+
+	r.checkAt(t, 0)
+	r.checkAt(t, modeInterval)
+	if r.monitor.loaded || !r.monitor.dirty || r.sink.calls != 1 {
+		t.Fatalf("expected unloaded dirty state after single alert, got loaded=%v dirty=%v calls=%d", r.monitor.loaded, r.monitor.dirty, r.sink.calls)
+	}
+	if got := strings.Count(logs.String(), "read-only mounts could not be loaded"); got != 1 {
+		t.Fatalf("expected a single warn log on repeated load errors, got %d in %q", got, logs.String())
+	}
+
+	r.loadErr = nil
+	r.persistErr = nil
+	r.entries[modePath(2)] = readonlyEntry(2)
+	r.checkAt(t, 2*modeInterval)
+	if !r.monitor.loaded || r.monitor.dirty {
+		t.Fatalf("expected monitor to load and flush dirty state, got loaded=%v dirty=%v", r.monitor.loaded, r.monitor.dirty)
+	}
+	if r.sink.calls != 1 || len(r.sink.msgs) != 1 {
+		t.Fatalf("expected saved mount 2 to suppress duplicate alert, got calls=%d msgs=%+v", r.sink.calls, r.sink.msgs)
+	}
+	if want := []string{modePath(1), modePath(2)}; !slices.Equal(r.saved.ReadOnlyMounts, want) {
+		t.Fatalf("expected flushed state %q to union observed and saved mounts, got %q", want, r.saved.ReadOnlyMounts)
+	}
+}
+
+func TestMountModesWarnsPlaceholderCauseForOccludedAndUnlistedChildren(t *testing.T) {
+	logs := useRecordedLog(t)
+
+	userDir := inaccessiblePrefixes[2]
+	homeDir := inaccessiblePrefixes[0]
+	userChild := userDir + "/42"
+	homeChild := homeDir + "/backup"
+	r := newModesRig(t,
+		config.DiskMountConfig{Path: userChild},
+		config.DiskMountConfig{Path: homeChild},
+	)
+	r.entries = map[string]mountEntry{
+		userDir:   {root: inaccessibleRoot + "dir", superOptions: "ro"},
+		userChild: {root: "/", superOptions: "rw"},
+		homeDir:   {root: inaccessibleRoot + "dir", superOptions: "ro"},
+	}
+	r.checkAt(t, 0)
+
+	if got := strings.Count(logs.String(), "the systemd sandbox hides it behind a placeholder"); got != 2 {
+		t.Fatalf("expected both occluded and unlisted children to warn with placeholder cause, got %d in %q", got, logs.String())
 	}
 }

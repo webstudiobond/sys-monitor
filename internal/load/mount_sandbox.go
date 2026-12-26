@@ -2,13 +2,22 @@ package load
 
 import (
 	"fmt"
+	"path"
 	"slices"
 	"strings"
 )
 
-const inaccessibleRoot = "/systemd/inaccessible/"
+const (
+	inaccessibleRoot = "/systemd/inaccessible/"
+	privateTmpMarker = "/systemd-private-"
+	privateTmpSuffix = "/tmp"
+)
 
-var maskedMountPrefixes = []string{"/home", "/root", "/run/user", "/tmp", "/var/tmp"}
+var (
+	inaccessiblePrefixes = []string{"/home", "/root", "/run/user"}
+	privateTmpPaths      = []string{"/tmp", "/var/tmp"}
+	maskedMountPrefixes  = slices.Concat(inaccessiblePrefixes, privateTmpPaths)
+)
 
 // ValidateMountPoints verifies on Linux that each configured path corresponds to an active host
 // mountpoint that the systemd sandbox of the daemon leaves visible.
@@ -25,11 +34,10 @@ func ValidateMountPoints(paths []string) error {
 
 func validateMountPoints(paths []string, mounts map[string]mountEntry) error {
 	for _, target := range paths {
-		entry, ok := mounts[target]
-		if !ok {
+		if _, ok := mounts[target]; !ok {
 			return fmt.Errorf("disk mount %q is not an active mountpoint", target)
 		}
-		if isPlaceholder(entry) {
+		if hiddenBySandbox(target, mounts) {
 			return fmt.Errorf("disk mount %q is hidden by the systemd sandbox: the daemon would inspect a placeholder instead of the filesystem; add a drop-in that exposes the path", target)
 		}
 	}
@@ -49,7 +57,7 @@ func HiddenMountPoints(paths []string) ([]string, error) {
 
 	hidden := make([]string, 0, len(paths))
 	for _, target := range paths {
-		if entry, ok := mounts[target]; ok && isPlaceholder(entry) {
+		if hiddenBySandbox(target, mounts) {
 			hidden = append(hidden, target)
 		}
 	}
@@ -70,8 +78,24 @@ func MaskedMountPaths(paths []string) []string {
 	return masked
 }
 
-func isPlaceholder(entry mountEntry) bool {
-	return strings.HasPrefix(entry.root, inaccessibleRoot)
+func hiddenBySandbox(target string, mounts map[string]mountEntry) bool {
+	for current := path.Clean(target); ; current = path.Dir(current) {
+		if entry, ok := mounts[current]; ok && isPlaceholder(current, entry) {
+			return true
+		}
+		if current == "/" || current == "." {
+			return false
+		}
+	}
+}
+
+func isPlaceholder(point string, entry mountEntry) bool {
+	if strings.HasPrefix(entry.root, inaccessibleRoot) {
+		return true
+	}
+	return slices.Contains(privateTmpPaths, point) &&
+		strings.Contains(entry.root, privateTmpMarker) &&
+		strings.HasSuffix(entry.root, privateTmpSuffix)
 }
 
 func underPath(target, prefix string) bool {

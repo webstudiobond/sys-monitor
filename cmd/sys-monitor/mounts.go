@@ -10,6 +10,7 @@ import (
 
 	"github.com/webstudiobond/sys-monitor/internal/config"
 	"github.com/webstudiobond/sys-monitor/internal/notify"
+	"github.com/webstudiobond/sys-monitor/internal/printable"
 )
 
 func mountPaths(disk config.DiskConfig) []string {
@@ -52,10 +53,14 @@ func announceHiddenMounts(ctx context.Context, dispatcher notify.Notifier, serve
 }
 
 func hiddenMountsMessage(server string, hidden []string, now time.Time) notify.Message {
+	escaped := make([]string, 0, len(hidden))
+	for _, mount := range hidden {
+		escaped = append(escaped, printable.Text(mount))
+	}
 	return notify.Message{
 		Category: notify.CategoryHealthcheck,
 		Title:    healthcheckTitle(server),
 		Body: fmt.Sprintf("Alert Time: %s\n\nThe systemd sandbox hides these configured mounts, so the daemon cannot measure them: %s.\nAdd a systemd drop-in that exposes them; the README describes it.",
-			now.Format(time.DateTime), strings.Join(hidden, ", ")),
+			now.Format(time.DateTime), strings.Join(escaped, ", ")),
 	}
 }

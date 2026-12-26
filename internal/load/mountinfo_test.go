@@ -87,7 +87,9 @@ func TestParseMountEntrySkipsLinesWithoutSuperblockOptions(t *testing.T) {
 		{name: "separator missing", line: "24 0 253:0 / / rw,relatime ext4 /dev/vda rw"},
 		{name: "separator before the mount point", line: "24 0 - 253:0 / / rw,relatime ext4 /dev/vda rw"},
 		{name: "filesystem type missing", line: "24 0 253:0 / / rw,relatime - /dev/vda rw"},
+		{name: "filesystem type empty before separator space", line: "24 0 253:0 / / rw,relatime -  /dev/vda rw"},
 		{name: "source missing", line: "24 0 253:0 / / rw,relatime - ext4"},
+		{name: "superblock options empty with trailing spaces", line: "24 0 253:0 / / rw,relatime - ext4 /dev/vda    "},
 	}
 
 	for _, tc := range tests {
@@ -127,6 +129,41 @@ func TestMountEntryReadOnlyReadsTheSuperblockOptions(t *testing.T) {
 	}
 }
 
+func TestParseMountEntryHandlesEmptySourceAndOptionSpaces(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		line      string
+		wantPoint string
+		wantEntry mountEntry
+	}{
+		{
+			name:      "empty source field",
+			line:      "55 24 0:29 / /run/empty rw,relatime shared:6 - ramfs  rw,size=4096k\r\n",
+			wantPoint: "/run/empty",
+			wantEntry: mountEntry{root: "/", fsType: "ramfs", source: "", superOptions: "rw,size=4096k"},
+		},
+		{
+			name:      "superblock options with embedded spaces",
+			line:      "56 24 0:30 / /mnt/cifs rw,relatime shared:7 - cifs //files.example/share rw,context=system u:object r:svirt t:s0\n",
+			wantPoint: "/mnt/cifs",
+			wantEntry: mountEntry{root: "/", fsType: "cifs", source: "//files.example/share", superOptions: "rw,context=system u:object r:svirt t:s0"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			point, entry, ok := parseMountEntry(tc.line)
+			if !ok || point != tc.wantPoint || entry != tc.wantEntry {
+				t.Fatalf("parseMountEntry() = (%q, %+v, %v), want (%q, %+v, true)", point, entry, ok, tc.wantPoint, tc.wantEntry)
+			}
+		})
+	}
+}
+
 func TestUnescapeMountField(t *testing.T) {
 	t.Parallel()
 
@@ -136,6 +173,10 @@ func TestUnescapeMountField(t *testing.T) {
 	}{
 		{raw: "/var/cache", want: "/var/cache"},
 		{raw: `/mnt/a\040b\011c\134d`, want: "/mnt/a b\tc\\d"},
+		{raw: `/mnt/max\377end`, want: "/mnt/max\xffend"},
+		{raw: `/mnt/over\400flow`, want: `/mnt/over\400flow`},
+		{raw: `/mnt/a\440b`, want: `/mnt/a\440b`},
+		{raw: `/mnt/high\777`, want: `/mnt/high\777`},
 		{raw: `/mnt/bad\999`, want: `/mnt/bad\999`},
 	}
 	for _, tc := range cases {

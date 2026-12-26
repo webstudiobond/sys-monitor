@@ -14,7 +14,7 @@ const (
 	mountInfoName      = "mountinfo"
 	mountInfoRootIdx   = 3
 	mountInfoFieldIdx  = 4
-	mountInfoSeparator = "-"
+	mountInfoSeparator = " - "
 	maxMountInfoSize   = 1 << 20
 )
 
@@ -90,19 +90,28 @@ func parseMountInfo(data []byte) map[string]mountEntry {
 }
 
 func parseMountEntry(line string) (string, mountEntry, bool) {
-	fields := strings.Fields(line)
+	line = strings.TrimRight(line, "\r\n")
+	head, tail, ok := strings.Cut(line, mountInfoSeparator)
+	if !ok {
+		return "", mountEntry{}, false
+	}
+	fields := strings.Fields(head)
 	if len(fields) <= mountInfoFieldIdx {
 		return "", mountEntry{}, false
 	}
-	separator := slices.Index(fields, mountInfoSeparator)
-	if separator <= mountInfoFieldIdx || len(fields) < separator+4 {
+	parts := strings.SplitN(tail, " ", 3)
+	if len(parts) != 3 {
+		return "", mountEntry{}, false
+	}
+	superOptions := strings.TrimRight(parts[2], " \t")
+	if parts[0] == "" || superOptions == "" {
 		return "", mountEntry{}, false
 	}
 	entry := mountEntry{
 		root:         unescapeMountField(fields[mountInfoRootIdx]),
-		fsType:       unescapeMountField(fields[separator+1]),
-		source:       unescapeMountField(fields[separator+2]),
-		superOptions: unescapeMountField(fields[separator+3]),
+		fsType:       unescapeMountField(parts[0]),
+		source:       unescapeMountField(parts[1]),
+		superOptions: unescapeMountField(superOptions),
 	}
 	return unescapeMountField(fields[mountInfoFieldIdx]), entry, true
 }
@@ -127,13 +136,16 @@ func unescapeMountField(raw string) string {
 }
 
 func parseOctalByte(digits string) (byte, bool) {
-	var value byte
+	var value int
 	for i := range 3 {
 		ch := digits[i]
 		if ch < '0' || ch > '7' {
 			return 0, false
 		}
-		value = value*8 + (ch - '0')
+		value = value*8 + int(ch-'0')
 	}
-	return value, true
+	if value > 0o377 {
+		return 0, false
+	}
+	return byte(value), true
 }

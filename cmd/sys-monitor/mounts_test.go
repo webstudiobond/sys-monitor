@@ -122,6 +122,11 @@ func TestHiddenMountsMessage(t *testing.T) {
 	if message.Category != notify.CategoryHealthcheck || message.Title != "⚠ sys-monitor: hidden.example.net" || message.Body != want {
 		t.Fatalf("unexpected hidden mounts alert %+v", message)
 	}
+
+	escaped := hiddenMountsMessage("hidden.example.net", []string{"/mnt/a\u202eb\nc"}, now)
+	if !strings.Contains(escaped.Body, "measure them: /mnt/a\\u202eb\\x0ac.\n") {
+		t.Fatalf("expected hidden mount path to be escaped, got %q", escaped.Body)
+	}
 }
 
 func TestAnnounceHiddenMounts(t *testing.T) {

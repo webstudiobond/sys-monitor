@@ -75,7 +75,7 @@ The package installs no config. Create `/etc/sys-monitor/config.json` for your h
 | `audit.whitelist[]` | `[]` | Accepted logins that are never reported. Each rule requires at least one of `ip` (list of addresses or CIDRs) or `fingerprint` (list of `SHA256:…` digests), with an optional `user`. A login matches when the user, any listed IP, and any listed fingerprint match. Empty means every accepted login triggers an alert. |
 | `disk.mounts[]` | `/` | Mounts reported in the load alert with used space and inodes (up to 8). Each entry takes `path`, an optional `threshold_pct` (1–99) for used space, and an optional `inode_threshold_pct` (1–99) for used inodes; either enables alerts. A mount that is read-only by design takes `"read_only": true` and is left out of the read-only remount alerts. On filesystems that report no inode count, `inode_threshold_pct` is ignored and `config validate` prints a warning. |
 | `disk.check_interval` | `5m` | How often mount usage is measured. Minimum `1m`. |
-| `disk.cooldown` | `6h` | Re-alert interval while a mount stays above its threshold. |
+| `disk.cooldown` | `6h` | Re-alert interval while a mount stays above its threshold. Resets after usage drops at least 2 percentage points below the threshold. |
 | `disk.escalation_step_pct` | `5` | Percentage-point increase since the last alert that triggers a re-alert before cooldown expires. |
 | `disk.read_only.enabled` | `true` | Reports a configured mount whose filesystem turned read-only. |
 | `disk.read_only.check_interval` | `30s` | How often the superblock of every configured mount is inspected. `10s`–`1h`. |

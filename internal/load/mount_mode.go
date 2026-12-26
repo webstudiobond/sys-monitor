@@ -45,6 +45,8 @@ type MountModes struct {
 	enabled     bool
 	unreadable  bool
 	loaded      bool
+	loadWarned  bool
+	dirty       bool
 }
 
 // NewMountModes creates a read-only remount monitor for the mounts of settings that are not declared
@@ -91,6 +93,9 @@ func (m *MountModes) Check(ctx context.Context, notifier notify.Notifier, now ti
 		return
 	}
 	m.ensureLoaded()
+	if m.dirty {
+		m.save()
+	}
 
 	entries, err := m.read()
 	if err != nil {
@@ -102,14 +107,15 @@ func (m *MountModes) Check(ctx context.Context, notifier notify.Notifier, now ti
 	}
 	m.unreadable = false
 
+	sendBlocked := false
 	for _, mount := range m.mounts {
 		entry, listed := entries[mount.Path]
 		switch {
+		case hiddenBySandbox(mount.Path, entries):
+			m.warnBlind(mount.Path, "the systemd sandbox hides it behind a placeholder")
+			continue
 		case !listed:
 			m.warnBlind(mount.Path, "it is not listed in the mount table")
-			continue
-		case isPlaceholder(entry):
-			m.warnBlind(mount.Path, "the systemd sandbox hides it behind a placeholder")
 			continue
 		}
 		delete(m.unlisted, mount.Path)
@@ -118,11 +124,11 @@ func (m *MountModes) Check(ctx context.Context, notifier notify.Notifier, now ti
 			m.recordWritable(mount.Path, now)
 			continue
 		}
-		if _, reported := m.reported[mount.Path]; reported || now.Before(m.retryAt) {
+		if _, reported := m.reported[mount.Path]; reported || sendBlocked || now.Before(m.retryAt) {
 			continue
 		}
 		if !m.report(ctx, notifier, mount.Path, entry, now) {
-			return
+			sendBlocked = true
 		}
 	}
 }
@@ -131,15 +137,22 @@ func (m *MountModes) ensureLoaded() {
 	if m.loaded {
 		return
 	}
-	m.loaded = true
 	if m.statePath == "" {
+		m.loaded = true
 		return
 	}
 	saved, err := m.load(m.statePath)
 	if err != nil {
-		slog.Warn("read-only mounts could not be loaded, a filesystem that is still read-only may be reported again", "error", err)
+		if !m.loadWarned {
+			m.loadWarned = true
+			slog.Warn("read-only mounts could not be loaded, a filesystem that is still read-only may be reported again", "error", err)
+		} else {
+			slog.Debug("read-only mounts still cannot be loaded", "error", err)
+		}
 		return
 	}
+	m.loaded = true
+	m.loadWarned = false
 	for _, mount := range m.mounts {
 		if slices.Contains(saved.ReadOnlyMounts, mount.Path) {
 			m.reported[mount.Path] = struct{}{}
@@ -173,6 +186,10 @@ func (m *MountModes) recordWritable(path string, now time.Time) {
 	m.writable[path] = now
 	if _, waiting := m.undelivered[path]; waiting {
 		delete(m.undelivered, path)
+		if len(m.undelivered) == 0 {
+			m.attempts = 0
+			m.retryAt = time.Time{}
+		}
 		slog.Info("filesystem is writable again before its read-only alert was delivered", "path", path)
 	}
 	if _, reported := m.reported[path]; !reported {
@@ -199,8 +216,18 @@ func (m *MountModes) save() {
 	if err := m.persist(m.statePath, func(current *state.State) {
 		current.ReadOnlyMounts = reported
 	}); err != nil {
-		slog.Warn("read-only mounts cannot be saved; a filesystem that is still read-only is reported again after a daemon restart",
-			"error", err)
+		if !m.dirty {
+			m.dirty = true
+			slog.Warn("read-only mounts cannot be saved; a filesystem that is still read-only is reported again after a daemon restart",
+				"error", err)
+		} else {
+			slog.Debug("read-only mounts still cannot be saved", "error", err)
+		}
+		return
+	}
+	if m.dirty {
+		m.dirty = false
+		slog.Info("read-only mounts saved after previous write failure")
 	}
 }
 
@@ -215,7 +242,7 @@ func readOnlyMessage(server, path string, entry mountEntry, now, writableAt time
 	}
 
 	var body strings.Builder
-	fmt.Fprintf(&body, "Time: %s\nMount: %s\nFilesystem: %s", now.Format(time.DateTime), path, filesystem)
+	fmt.Fprintf(&body, "Time: %s\nMount: %s\nFilesystem: %s", now.Format(time.DateTime), printable.Text(path), filesystem)
 	if options := printable.Clip(entry.superOptions, maxOptionsBytes); options != "" {
 		fmt.Fprintf(&body, "\nOptions: %s", options)
 	}

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/webstudiobond/sys-monitor/internal/notify"
+	"github.com/webstudiobond/sys-monitor/internal/printable"
 )
 
 type snapshot struct {
@@ -67,6 +68,8 @@ func renderDiskUsage(usage diskUsage) string {
 	label := usage.path
 	if label == "" {
 		label = "/"
+	} else {
+		label = printable.Text(label)
 	}
 	if !usage.known {
 		return "FS " + label + ": unknown"

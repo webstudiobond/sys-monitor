@@ -407,3 +407,118 @@ func TestDiskAlertGateResetsOnlyRecoveredResources(t *testing.T) {
 		t.Fatal("expected a new crossing after recovery to alert immediately")
 	}
 }
+
+func TestDiskMonitorRecoveryHysteresisAndEscalationDisabled(t *testing.T) {
+	t.Parallel()
+
+	t.Run("hysteresis suppresses oscillation", func(t *testing.T) {
+		t.Parallel()
+
+		monitor := NewDiskMonitor(config.DiskConfig{
+			Cooldown:          6 * time.Hour,
+			EscalationStepPct: 5,
+			Mounts:            []config.DiskMountConfig{{Path: "/srv/hysteresis", ThresholdPct: 85}},
+		}, "srv")
+		pct := 85
+		monitor.measure = func(path string) (diskUsage, error) {
+			return diskUsage{path: path, freeGB: 10, totalGB: 100, usedPct: pct, known: true}, nil
+		}
+
+		sink := &recordedNotifier{}
+		base := time.Date(2026, time.June, 1, 12, 0, 0, 0, time.UTC)
+		for _, step := range []struct {
+			pct    int
+			offset time.Duration
+			want   int
+		}{
+			{pct: 85, offset: 0, want: 1},
+			{pct: 84, offset: time.Minute, want: 1},
+			{pct: 85, offset: 2 * time.Minute, want: 1},
+			{pct: 83, offset: 3 * time.Minute, want: 1},
+			{pct: 85, offset: 4 * time.Minute, want: 2},
+		} {
+			pct = step.pct
+			monitor.Check(t.Context(), sink, base.Add(step.offset))
+			if len(sink.msgs) != step.want {
+				t.Fatalf("at pct=%d offset=%s: expected %d alerts, got %d", step.pct, step.offset, step.want, len(sink.msgs))
+			}
+		}
+	})
+
+	t.Run("small thresholds recover without looping", func(t *testing.T) {
+		t.Parallel()
+
+		for _, tc := range []struct {
+			threshold int
+			stillPct  int
+			clearPct  int
+		}{
+			{threshold: 0, stillPct: 0, clearPct: 0},
+			{threshold: 1, stillPct: 1, clearPct: 0},
+			{threshold: 2, stillPct: 1, clearPct: 0},
+			{threshold: 3, stillPct: 2, clearPct: 1},
+			{threshold: 4, stillPct: 3, clearPct: 2},
+		} {
+			if tc.threshold > 0 && (diskResource{pct: tc.stillPct, threshold: tc.threshold}).recovered() {
+				t.Fatalf("threshold %d: expected pct %d not to recover", tc.threshold, tc.stillPct)
+			}
+			if !(diskResource{pct: tc.clearPct, threshold: tc.threshold}).recovered() {
+				t.Fatalf("threshold %d: expected pct %d to recover", tc.threshold, tc.clearPct)
+			}
+		}
+
+		monitor := NewDiskMonitor(config.DiskConfig{
+			Cooldown:          time.Hour,
+			EscalationStepPct: 5,
+			Mounts:            []config.DiskMountConfig{{Path: "/srv/tiny", ThresholdPct: 1}},
+		}, "srv")
+		pct := 1
+		monitor.measure = func(path string) (diskUsage, error) {
+			return diskUsage{path: path, freeGB: 99, totalGB: 100, usedPct: pct, known: true}, nil
+		}
+		sink := &recordedNotifier{}
+		base := time.Date(2026, time.June, 1, 12, 0, 0, 0, time.UTC)
+		monitor.Check(t.Context(), sink, base)
+		monitor.Check(t.Context(), sink, base.Add(time.Minute))
+		if len(sink.msgs) != 1 {
+			t.Fatalf("expected repeat at pct=1 threshold=1 to be suppressed, got %d alerts", len(sink.msgs))
+		}
+		pct = 0
+		monitor.Check(t.Context(), sink, base.Add(2*time.Minute))
+		pct = 1
+		monitor.Check(t.Context(), sink, base.Add(3*time.Minute))
+		if len(sink.msgs) != 2 {
+			t.Fatalf("expected recovery at pct=0 to allow next alert at pct=1, got %d alerts", len(sink.msgs))
+		}
+	})
+
+	t.Run("disabled escalation step keeps critical rule", func(t *testing.T) {
+		t.Parallel()
+
+		gate := &diskAlertGate{cooldown: 6 * time.Hour, escalationStep: 0}
+		now := time.Date(2026, time.June, 1, 12, 0, 0, 0, time.UTC)
+		space := diskResource{pct: 85, threshold: 85}
+		inodes := diskResource{}
+		gate.recordSent(space, inodes, now)
+
+		space.pct = 90
+		if gate.allow(space, inodes, now.Add(time.Minute)) {
+			t.Fatal("expected escalationStep=0 not to bypass cooldown on +5%")
+		}
+		space.pct = 98
+		if !gate.allow(space, inodes, now.Add(2*time.Minute)) {
+			t.Fatal("expected critical threshold 98% to escalate even with escalationStep=0")
+		}
+	})
+}
+
+func TestLowDiskMessageEscapesMountPath(t *testing.T) {
+	t.Parallel()
+
+	at := time.Date(2026, time.June, 1, 12, 0, 0, 0, time.UTC)
+	msg := lowDiskMessage("srv", diskUsage{path: "/mnt/a\u202eb\nc", usedPct: 90, freeGB: 10, totalGB: 100, known: true},
+		diskResource{pct: 90, threshold: 85}, diskResource{}, at)
+	if !strings.Contains(msg.Body, "Mount: /mnt/a\\u202eb\\x0ac\n") {
+		t.Fatalf("expected mount path to be escaped, got %q", msg.Body)
+	}
+}
