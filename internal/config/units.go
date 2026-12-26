@@ -12,6 +12,7 @@ import (
 const (
 	defaultUnitsCheckInterval   = time.Minute
 	minUnitsCheckInterval       = 15 * time.Second
+	maxUnitsCheckInterval       = time.Hour
 	maxWatchedUnits             = 32
 	maxUnitNameLength           = 256
 	defaultUnitRestartThreshold = 3
@@ -68,7 +69,7 @@ func buildUnits(raw *fileUnits) (UnitsConfig, error) {
 		return UnitsConfig{CheckInterval: defaultUnitsCheckInterval}, nil
 	}
 
-	interval, err := parseUnitsCheckInterval(raw.CheckInterval)
+	interval, err := parseBoundedDuration(raw.CheckInterval, "units.check_interval", defaultUnitsCheckInterval, minUnitsCheckInterval, maxUnitsCheckInterval)
 	if err != nil {
 		return UnitsConfig{}, err
 	}
@@ -99,11 +100,11 @@ func buildUnitRestarts(raw *fileUnitRestarts) (UnitRestartsConfig, error) {
 		}
 		threshold = *raw.Threshold
 	}
-	window, err := parseUnitRestartDuration(raw.Window, "units.restarts.window", defaultUnitRestartWindow, minUnitRestartWindow, maxUnitRestartWindow)
+	window, err := parseBoundedDuration(raw.Window, "units.restarts.window", defaultUnitRestartWindow, minUnitRestartWindow, maxUnitRestartWindow)
 	if err != nil {
 		return UnitRestartsConfig{}, err
 	}
-	cooldown, err := parseUnitRestartDuration(raw.Cooldown, "units.restarts.cooldown", defaultUnitRestartCooldown, minUnitRestartCooldown, maxUnitRestartCooldown)
+	cooldown, err := parseBoundedDuration(raw.Cooldown, "units.restarts.cooldown", defaultUnitRestartCooldown, minUnitRestartCooldown, maxUnitRestartCooldown)
 	if err != nil {
 		return UnitRestartsConfig{}, err
 	}
@@ -113,34 +114,6 @@ func buildUnitRestarts(raw *fileUnitRestarts) (UnitRestartsConfig, error) {
 		Window:    window,
 		Cooldown:  cooldown,
 	}, nil
-}
-
-func parseUnitRestartDuration(raw, field string, fallback, low, high time.Duration) (time.Duration, error) {
-	if raw == "" {
-		return fallback, nil
-	}
-	parsed, err := time.ParseDuration(raw)
-	if err != nil {
-		return 0, fmt.Errorf("%s: %w", field, err)
-	}
-	if parsed < low || parsed > high {
-		return 0, fmt.Errorf("%s must be between %s and %s", field, low, high)
-	}
-	return parsed, nil
-}
-
-func parseUnitsCheckInterval(raw string) (time.Duration, error) {
-	if raw == "" {
-		return defaultUnitsCheckInterval, nil
-	}
-	parsed, err := time.ParseDuration(raw)
-	if err != nil {
-		return 0, fmt.Errorf("units.check_interval: %w", err)
-	}
-	if parsed < minUnitsCheckInterval {
-		return 0, fmt.Errorf("units.check_interval must be at least %s", minUnitsCheckInterval)
-	}
-	return parsed, nil
 }
 
 func parseWatchedUnits(raw []string) ([]string, error) {

@@ -137,11 +137,12 @@ func TestLoadFileRejectsInvalidDiskConfig(t *testing.T) {
 		{name: "relative path", disk: `"mounts": [{"path": "home"}]`, wantErr: "absolute path"},
 		{name: "trailing slash", disk: `"mounts": [{"path": "/home/"}]`, wantErr: "canonical path"},
 		{name: "dotdot segment", disk: `"mounts": [{"path": "/home/../var"}]`, wantErr: "canonical path"},
-		{name: "control character", disk: `"mounts": [{"path": "/home\n"}]`, wantErr: "control characters"},
 		{name: "duplicate path", disk: `"mounts": [{"path": "/home"},{"path": "/home"}]`, wantErr: "duplicates"},
-		{name: "check interval too short", disk: `"check_interval": "30s", "mounts": [{"path": "/"}]`, wantErr: "at least 1m0s"},
+		{name: "check interval too short", disk: `"check_interval": "30s", "mounts": [{"path": "/"}]`, wantErr: "must be between 1m0s and 24h0m0s"},
+		{name: "check interval too long", disk: `"check_interval": "25h", "mounts": [{"path": "/"}]`, wantErr: "must be between 1m0s and 24h0m0s"},
 		{name: "bad check interval", disk: `"check_interval": "soon", "mounts": [{"path": "/"}]`, wantErr: "disk.check_interval"},
-		{name: "negative cooldown", disk: `"cooldown": "-1m", "mounts": [{"path": "/"}]`, wantErr: "must not be negative"},
+		{name: "negative cooldown", disk: `"cooldown": "-1m", "mounts": [{"path": "/"}]`, wantErr: "must be between 0s and 168h0m0s"},
+		{name: "disk cooldown above limit", disk: `"cooldown": "169h", "mounts": [{"path": "/"}]`, wantErr: "must be between 0s and 168h0m0s"},
 		{name: "bad cooldown", disk: `"cooldown": "soon", "mounts": [{"path": "/"}]`, wantErr: "disk.cooldown:"},
 		{name: "escalation step too low", disk: `"escalation_step_pct": 0, "mounts": [{"path": "/"}]`, wantErr: "escalation_step_pct must be between"},
 		{name: "escalation step too high", disk: `"escalation_step_pct": 51, "mounts": [{"path": "/"}]`, wantErr: "escalation_step_pct must be between"},
@@ -186,5 +187,27 @@ func TestLoadFileRejectsInvalidDiskConfig(t *testing.T) {
 				}
 			})
 		}
+	}
+	nonPrintable := []struct {
+		name string
+		path string
+	}{
+		{name: "control character", path: `/home\n`},
+		{name: "c1 control character", path: `/home\u0085`},
+		{name: "bidi override", path: `/home\u202e`},
+	}
+	for _, tc := range nonPrintable {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			doc := mutateConfig(t, `"load": {`, `"disk": {"mounts": [{"path": "`+tc.path+`"}]}, "load": {`)
+			_, err := loadFromDir(t.Context(), writeTrustedConfig(t, doc))
+			if err == nil || !strings.Contains(err.Error(), "non-printable characters") {
+				t.Fatalf("expected non-printable path error, got %v", err)
+			}
+		})
+	}
+	if _, err := validateMountPath("/mnt/\xff"); err == nil || !strings.Contains(err.Error(), "must be valid UTF-8") {
+		t.Fatalf("expected invalid UTF-8 error for mount path, got %v", err)
 	}
 }

@@ -687,12 +687,16 @@ func TestRunDaemonKeepsRunningWhenTheHiddenMountsAlertCannotBeSent(t *testing.T)
 	rig.sender.failures.Store(1)
 	stop := rig.runUntilCanceled(t)
 
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(logs.String(), "hidden mounts alert cannot be delivered") {
+		if time.Now().After(deadline) {
+			t.Fatalf("expected the failed alert to be logged, got %q", logs.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	assertSystemdHandshake(t, rig, stop)
 	if !slices.Equal(rig.load.diskPaths, []string{"/"}) {
 		t.Fatalf("expected the hidden mount to stay out of the load report, got %q", rig.load.diskPaths)
-	}
-	if !strings.Contains(logs.String(), "hidden mounts alert cannot be delivered") {
-		t.Fatalf("expected the failed alert to be logged, got %q", logs.String())
 	}
 }
 
@@ -835,6 +839,26 @@ func TestWatchProbeChecksImmediatelyAndOnEveryTick(t *testing.T) {
 				awaitChecks(t, checks, tc.want)
 				stop(t)
 			})
+		}
+	}
+}
+
+func TestWatchProbeExitsWithoutCheckingWhenCanceledOrNonPositiveInterval(t *testing.T) {
+	t.Parallel()
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	canceledProbe := &fakeDiskProbe{interval: time.Second}
+	watchProbe(canceled, canceledProbe, newRecordingSender(), time.Now)
+	if canceledProbe.checks.Load() != 0 {
+		t.Fatalf("expected canceled watchProbe not to run check, got %d", canceledProbe.checks.Load())
+	}
+
+	for _, interval := range []time.Duration{0, -time.Second} {
+		probe := &fakeDiskProbe{interval: interval}
+		watchProbe(t.Context(), probe, newRecordingSender(), time.Now)
+		if probe.checks.Load() != 0 {
+			t.Fatalf("expected non-positive interval %s not to run check, got %d", interval, probe.checks.Load())
 		}
 	}
 }

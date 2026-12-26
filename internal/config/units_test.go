@@ -135,7 +135,8 @@ func TestLoadFileRejectsInvalidUnitsConfig(t *testing.T) {
 		{name: "uninstantiated template", units: `"watch": ["bro@.service"]`, wantErr: "uninstantiated template"},
 		{name: "double dot", units: `"watch": ["a..b.service"]`, wantErr: "malformed"},
 		{name: "oversized name", units: `"watch": ["` + strings.Repeat("a", 260) + `.service"]`, wantErr: "must not exceed 256 characters"},
-		{name: "check interval too short", units: `"check_interval": "10s", "watch": ["svc-five.service"]`, wantErr: "at least 15s"},
+		{name: "check interval too short", units: `"check_interval": "10s", "watch": ["svc-five.service"]`, wantErr: "units.check_interval must be between 15s and 1h0m0s"},
+		{name: "check interval too long", units: `"check_interval": "2h", "watch": ["svc-five.service"]`, wantErr: "units.check_interval must be between 15s and 1h0m0s"},
 		{name: "bad check interval", units: `"check_interval": "often", "watch": ["svc-six.service"]`, wantErr: "units.check_interval"},
 		{name: "unknown units field", units: `"extra": true, "watch": ["svc-seven.service"]`, wantErr: `unknown field "extra"`},
 	}

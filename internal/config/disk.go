@@ -7,12 +7,16 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
 	defaultDiskCheckInterval  = 5 * time.Minute
 	minDiskCheckInterval      = time.Minute
+	maxDiskCheckInterval      = 24 * time.Hour
 	defaultDiskCooldown       = 6 * time.Hour
+	maxDiskCooldown           = 7 * 24 * time.Hour
 	defaultDiskEscalationStep = 5
 	minDiskEscalationStep     = 1
 	maxDiskEscalationStep     = 50
@@ -55,11 +59,11 @@ func buildDisk(raw *fileDisk) (DiskConfig, error) {
 		}, nil
 	}
 
-	interval, err := parseDiskCheckInterval(raw.CheckInterval)
+	interval, err := parseBoundedDuration(raw.CheckInterval, "disk.check_interval", defaultDiskCheckInterval, minDiskCheckInterval, maxDiskCheckInterval)
 	if err != nil {
 		return DiskConfig{}, err
 	}
-	cooldown, err := parseDiskCooldown(raw.Cooldown)
+	cooldown, err := parseBoundedDuration(raw.Cooldown, "disk.cooldown", defaultDiskCooldown, 0, maxDiskCooldown)
 	if err != nil {
 		return DiskConfig{}, err
 	}
@@ -83,34 +87,6 @@ func buildDisk(raw *fileDisk) (DiskConfig, error) {
 		EscalationStepPct: step,
 		ReadOnly:          readOnly,
 	}, nil
-}
-
-func parseDiskCheckInterval(raw string) (time.Duration, error) {
-	if raw == "" {
-		return defaultDiskCheckInterval, nil
-	}
-	parsed, err := time.ParseDuration(raw)
-	if err != nil {
-		return 0, fmt.Errorf("disk.check_interval: %w", err)
-	}
-	if parsed < minDiskCheckInterval {
-		return 0, fmt.Errorf("disk.check_interval must be at least %s", minDiskCheckInterval)
-	}
-	return parsed, nil
-}
-
-func parseDiskCooldown(raw string) (time.Duration, error) {
-	if raw == "" {
-		return defaultDiskCooldown, nil
-	}
-	parsed, err := time.ParseDuration(raw)
-	if err != nil {
-		return 0, fmt.Errorf("disk.cooldown: %w", err)
-	}
-	if parsed < 0 {
-		return 0, errors.New("disk.cooldown must not be negative")
-	}
-	return parsed, nil
 }
 
 func parseDiskEscalationStep(raw *int) (int, error) {
@@ -166,16 +142,9 @@ func parseDiskReadOnly(raw *fileReadOnly) (ReadOnlyConfig, error) {
 		return ReadOnlyConfig{Enabled: true, CheckInterval: defaultReadOnlyInterval}, nil
 	}
 
-	interval := defaultReadOnlyInterval
-	if raw.CheckInterval != "" {
-		parsed, err := time.ParseDuration(raw.CheckInterval)
-		if err != nil {
-			return ReadOnlyConfig{}, fmt.Errorf("disk.read_only.check_interval: %w", err)
-		}
-		if parsed < minReadOnlyInterval || parsed > maxReadOnlyInterval {
-			return ReadOnlyConfig{}, fmt.Errorf("disk.read_only.check_interval must be between %s and %s", minReadOnlyInterval, maxReadOnlyInterval)
-		}
-		interval = parsed
+	interval, err := parseBoundedDuration(raw.CheckInterval, "disk.read_only.check_interval", defaultReadOnlyInterval, minReadOnlyInterval, maxReadOnlyInterval)
+	if err != nil {
+		return ReadOnlyConfig{}, err
 	}
 	return ReadOnlyConfig{Enabled: raw.Enabled == nil || *raw.Enabled, CheckInterval: interval}, nil
 }
@@ -194,10 +163,12 @@ func validateMountPath(raw string) (string, error) {
 	if raw == "" {
 		return "", errors.New("must not be empty")
 	}
-	for i := range len(raw) {
-		b := raw[i]
-		if b < 0x20 || b == 0x7f {
-			return "", errors.New("must not contain control characters")
+	if !utf8.ValidString(raw) {
+		return "", errors.New("must be valid UTF-8")
+	}
+	for _, r := range raw {
+		if !unicode.IsPrint(r) {
+			return "", errors.New("must not contain non-printable characters")
 		}
 	}
 	if !strings.HasPrefix(raw, "/") {

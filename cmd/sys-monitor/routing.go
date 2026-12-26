@@ -43,6 +43,16 @@ func buildRouting(cfg *config.RoutingConfig) notify.Routing {
 			byCategory[item.category] = converted
 		}
 	}
+	if routing.Default != nil && routing.Default.Escalate != nil {
+		for _, oneShot := range []notify.Category{notify.CategoryReboot, notify.CategoryHealthcheck} {
+			if _, exists := byCategory[oneShot]; !exists {
+				byCategory[oneShot] = &notify.Route{
+					Channels: routing.Default.Channels,
+					Fallback: routing.Default.Fallback,
+				}
+			}
+		}
+	}
 	if len(byCategory) > 0 {
 		routing.ByCategory = byCategory
 	}

@@ -235,7 +235,7 @@ func runDaemon(ctx context.Context, env *environment) error {
 	})
 	if len(hidden) > 0 {
 		wg.Go(func() {
-			announceHiddenMounts(ctx, dispatcher, settings.ServerName, hidden, env.now)
+			announceHiddenMounts(ctx, dispatcher, settings.ServerName, hidden, env.now, defaultWaitFor)
 		})
 	}
 	if rebootMonitor != nil {
@@ -306,9 +306,13 @@ func runDaemon(ctx context.Context, env *environment) error {
 }
 
 func watchProbe(ctx context.Context, probe periodicProbe, notifier notify.Notifier, now func() time.Time) {
+	interval := probe.Interval()
+	if ctx.Err() != nil || interval <= 0 {
+		return
+	}
 	probe.Check(ctx, notifier, now())
 
-	ticker := time.NewTicker(probe.Interval())
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {

@@ -160,6 +160,25 @@ func irregularFileStat(file *os.File) (fs.FileInfo, error) {
 	return irregularInfo{FileInfo: info}, nil
 }
 
+type specialBitsInfo struct {
+	fs.FileInfo
+	bits fs.FileMode
+}
+
+func (i specialBitsInfo) Mode() fs.FileMode {
+	return i.FileInfo.Mode() | i.bits
+}
+
+func specialBitsFileStat(bits fs.FileMode) func(*os.File) (fs.FileInfo, error) {
+	return func(file *os.File) (fs.FileInfo, error) {
+		info, err := defaultFileStat(file)
+		if err != nil {
+			return nil, err
+		}
+		return specialBitsInfo{FileInfo: info, bits: bits}, nil
+	}
+}
+
 type handleCloser struct {
 	open func(string, int, fs.FileMode) (*os.File, error)
 	dir  *os.File

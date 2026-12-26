@@ -382,6 +382,38 @@ func TestReadTrustedFileSurfacesDirectoryCloseFailure(t *testing.T) {
 	}
 }
 
+func TestVerifyTrustedOwnerRejectsSpecialBits(t *testing.T) {
+	dir := writeTrustedConfig(t, "{}")
+	path := filepath.Join(dir, "config.json")
+	origStat := fileStat
+	t.Cleanup(func() { fileStat = origStat })
+
+	cases := []struct {
+		name string
+		bits fs.FileMode
+	}{
+		{name: "setuid", bits: fs.ModeSetuid},
+		{name: "setgid", bits: fs.ModeSetgid},
+		{name: "sticky", bits: fs.ModeSticky},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fileStat = specialBitsFileStat(tc.bits)
+			_, fileErr := readTrustedFileFromDir(dir, "config.json")
+			assertTrustedPathError(t, fileErr, dir, "must not have special permission bits")
+
+			_, _, dirErr := openTrustedDir(dir)
+			assertTrustedPathError(t, dirErr, dir, "must not have special permission bits")
+		})
+	}
+	fileStat = origStat
+
+	chmodConfigEntry(t, path, 0o400|fs.ModeSticky)
+	_, err := readTrustedFileFromDir(dir, "config.json")
+	assertTrustedPathError(t, err, path, "must not have special permission bits")
+}
+
 func TestReadTrustedFileSurfacesRootCloseFailure(t *testing.T) {
 	dir := writeTrustedConfig(t, "{}")
 

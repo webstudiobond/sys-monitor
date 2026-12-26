@@ -11,6 +11,12 @@ import (
 	"time"
 )
 
+const (
+	minEscalationAfter  = 2
+	maxEscalationAfter  = 100
+	maxEscalationWindow = 24 * time.Hour
+)
+
 var channelNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
 type fileChannelHeader struct {
@@ -171,6 +177,9 @@ func buildNtfyChannel(name string, raw json.RawMessage) (ChannelConfig, error) {
 	if !ntfyTopicPattern.MatchString(cfg.Topic) {
 		return ChannelConfig{}, fmt.Errorf("channels.%s.topic format is invalid: must contain only letters, digits, underscores, or dashes", name)
 	}
+	if len(cfg.Topic) > maxNtfyTopicLength {
+		return ChannelConfig{}, fmt.Errorf("channels.%s.topic must not exceed %d characters", name, maxNtfyTopicLength)
+	}
 	if err := validateBearerToken("channels."+name+".token", cfg.Token, false); err != nil {
 		return ChannelConfig{}, err
 	}
@@ -247,15 +256,15 @@ func buildRouteRule(scope string, raw *fileRouteRule, known map[string]struct{},
 }
 
 func buildEscalationRule(scope string, raw *fileEscalationRule, known, primary map[string]struct{}) (*EscalationRule, map[string]struct{}, error) {
-	if raw.After < 2 {
-		return nil, nil, fmt.Errorf("%s.after must be at least 2", scope)
+	if raw.After < minEscalationAfter || raw.After > maxEscalationAfter {
+		return nil, nil, fmt.Errorf("%s.after must be between %d and %d", scope, minEscalationAfter, maxEscalationAfter)
 	}
 	window, err := time.ParseDuration(raw.Window)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s.window: %w", scope, err)
 	}
-	if window <= 0 {
-		return nil, nil, fmt.Errorf("%s.window must be positive", scope)
+	if window <= 0 || window > maxEscalationWindow {
+		return nil, nil, fmt.Errorf("%s.window must be positive and at most %s", scope, maxEscalationWindow)
 	}
 
 	channels, set, err := validateChannelList(scope+".channels", raw.Channels, known, true)

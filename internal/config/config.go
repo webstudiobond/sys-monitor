@@ -13,7 +13,10 @@ import (
 const (
 	defaultCheckInterval = 25 * time.Second
 	minCheckInterval     = 5 * time.Second
+	maxCheckInterval     = time.Hour
 	defaultLoadCooldown  = time.Minute
+	maxLoadCooldown      = 24 * time.Hour
+	maxAuditRepeatWindow = 24 * time.Hour
 	defaultConfigDir     = "/etc/sys-monitor"
 	defaultConfigFile    = "config.json"
 	credentialEnvVar     = "CREDENTIALS_DIRECTORY"
@@ -226,8 +229,17 @@ func Load(ctx context.Context) (*Config, error) {
 	return loadFromDir(ctx, configDir)
 }
 
+func hasParentSegment(rawPath string) bool {
+	for segment := range strings.SplitSeq(rawPath, string(filepath.Separator)) {
+		if segment == ".." {
+			return true
+		}
+	}
+	return false
+}
+
 func loadCredentialFromDir(rawDir string) (*Config, error) {
-	if rawDir == "" || strings.ContainsRune(rawDir, 0) || !filepath.IsAbs(rawDir) {
+	if rawDir == "" || strings.ContainsRune(rawDir, 0) || !filepath.IsAbs(rawDir) || hasParentSegment(rawDir) {
 		return nil, fmt.Errorf("credential directory %q is invalid", rawDir)
 	}
 	root := filepath.Clean(credentialRoot)

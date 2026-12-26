@@ -231,6 +231,9 @@ func verifyTrustedOwner(label, path string, info fs.FileInfo, checkMode func(fs.
 	if owner.uid < 0 || owner.gid < 0 || uint64(stat.Uid) != uint64(owner.uid) || uint64(stat.Gid) != uint64(owner.gid) {
 		return nil, fmt.Errorf("%s %q owned by uid %d gid %d, expected uid %d gid %d", label, path, stat.Uid, stat.Gid, owner.uid, owner.gid)
 	}
+	if info.Mode()&(fs.ModeSetuid|fs.ModeSetgid|fs.ModeSticky) != 0 {
+		return nil, fmt.Errorf("%s %q must not have special permission bits", label, path)
+	}
 	if perm := info.Mode().Perm(); !checkMode(perm) {
 		return nil, fmt.Errorf("%s %q has mode %04o, expected %s", label, path, perm, wantDesc)
 	}

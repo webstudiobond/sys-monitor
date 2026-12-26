@@ -9,11 +9,14 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
-	maxTokenLength    = 4096
-	maxUserNameLength = 64
+	maxTokenLength      = 4096
+	maxUserNameLength   = 64
+	maxServerNameLength = 128
+	maxNtfyTopicLength  = 64
 )
 
 var (
@@ -29,6 +32,8 @@ func normalizeServerName(name string) (string, error) {
 	switch {
 	case trimmed == "":
 		return "", errors.New("server_name must not be empty")
+	case len(trimmed) > maxServerNameLength:
+		return "", fmt.Errorf("server_name must not exceed %d characters", maxServerNameLength)
 	case !serverNamePattern.MatchString(trimmed):
 		return "", errors.New("server_name may contain only letters, digits, spaces, dots, underscores, plus, and minus")
 	default:
@@ -49,7 +54,7 @@ func validateURL(field, rawURL string, allowInsecureHTTP bool) error {
 		return fmt.Errorf("%s host is missing", field)
 	case parsed.User != nil:
 		return fmt.Errorf("%s must not embed credentials", field)
-	case parsed.RawQuery != "" || parsed.Fragment != "":
+	case parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" || strings.Contains(rawURL, "#"):
 		return fmt.Errorf("%s must not contain a query or a fragment", field)
 	}
 
@@ -92,24 +97,63 @@ func validateBearerToken(field, token string, required bool) error {
 
 func validateHostPort(name string) error {
 	host, portStr, err := net.SplitHostPort(name)
-	if err != nil {
-		host = name
-	} else {
-		port, portErr := strconv.Atoi(portStr)
-		if portErr != nil || port < 1 || port > 65535 {
-			return errors.New("port must be between 1 and 65535")
+	if err == nil {
+		if portErr := validatePort(portStr); portErr != nil {
+			return portErr
 		}
+		if addr, addrErr := netip.ParseAddr(host); addrErr == nil {
+			return rejectIPv6Zone(addr)
+		}
+		return validateDomain(host)
 	}
+	if strings.HasPrefix(name, "[") && strings.HasSuffix(name, "]") {
+		inner := name[1 : len(name)-1]
+		addr, addrErr := netip.ParseAddr(inner)
+		if addrErr != nil || !addr.Is6() {
+			return errors.New("bracketed host must be an IPv6 address")
+		}
+		return rejectIPv6Zone(addr)
+	}
+	if addr, addrErr := netip.ParseAddr(name); addrErr == nil {
+		return rejectIPv6Zone(addr)
+	}
+	return validateDomain(name)
+}
 
-	cleanHost := strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
-	if _, addrErr := netip.ParseAddr(cleanHost); addrErr == nil {
-		return nil
+func validatePort(portStr string) error {
+	if portStr == "" || portStr[0] < '1' || portStr[0] > '9' || !isNumericLabel(portStr) {
+		return errors.New("port must be between 1 and 65535")
 	}
-	return validateDomain(cleanHost)
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port > 65535 {
+		return errors.New("port must be between 1 and 65535")
+	}
+	return nil
+}
+
+func rejectIPv6Zone(addr netip.Addr) error {
+	if addr.Zone() != "" {
+		return errors.New("must not include an IPv6 zone")
+	}
+	return nil
+}
+
+func parseBoundedDuration(raw, field string, fallback, low, high time.Duration) (time.Duration, error) {
+	if raw == "" {
+		return fallback, nil
+	}
+	parsed, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", field, err)
+	}
+	if parsed < low || parsed > high {
+		return 0, fmt.Errorf("%s must be between %s and %s", field, low, high)
+	}
+	return parsed, nil
 }
 
 func validateDomain(domain string) error {
-	normalized := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	normalized := strings.TrimSuffix(strings.ToLower(domain), ".")
 	if normalized == "localhost" {
 		return nil
 	}

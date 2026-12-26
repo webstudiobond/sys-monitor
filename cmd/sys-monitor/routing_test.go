@@ -77,6 +77,31 @@ func assertEscalation(t *testing.T, route *notify.Route, after int, window time.
 	}
 }
 
+func TestBuildRoutingStripsDefaultEscalationForOneShotCategories(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.RoutingConfig{
+		Default: &config.RouteRule{
+			Channels: []string{"ntfy-load"},
+			Escalate: &config.EscalationRule{After: 2, Window: 15 * time.Minute, Channels: []string{"mx-page"}},
+			Fallback: []string{"tg-backup"},
+		},
+	}
+	got := buildRouting(&cfg)
+	if got.Default == nil || got.Default.Escalate == nil {
+		t.Fatalf("expected default route to keep escalation, got %+v", got.Default)
+	}
+	for _, category := range []notify.Category{notify.CategoryReboot, notify.CategoryHealthcheck} {
+		route := got.ByCategory[category]
+		if route == nil || route.Escalate != nil || !slices.Equal(route.Channels, cfg.Default.Channels) || !slices.Equal(route.Fallback, cfg.Default.Fallback) {
+			t.Fatalf("expected %s to inherit default channels and fallback without escalation, got %+v", category, route)
+		}
+	}
+	if len(got.ByCategory) != 2 {
+		t.Fatalf("expected only one-shot categories to be synthesized, got %+v", got.ByCategory)
+	}
+}
+
 func TestBuildRoutingWithoutRulesFallsBackToEveryChannel(t *testing.T) {
 	t.Parallel()
 

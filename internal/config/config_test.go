@@ -200,6 +200,11 @@ func TestLoadRejectsUntrustedCredentialDirectory(t *testing.T) {
 			wantErr: "is invalid",
 		},
 		{
+			name:    "uncleaned dotdot segment in credential directory",
+			prepare: func(*testing.T) string { return rootDir + "/unit.service/sub/.." },
+			wantErr: "is invalid",
+		},
+		{
 			name: "writable credential directory",
 			prepare: func(t *testing.T) string {
 				return writeCredentialFixture(t, rootDir, "writable-dir.service", 0o750, 0o440)

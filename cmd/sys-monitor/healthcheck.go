@@ -117,9 +117,24 @@ func unreadableStateMessage(server string, cause error, now time.Time, settings 
 	}
 }
 
+func hasDiskAlerts(disk config.DiskConfig) bool {
+	for _, mount := range disk.Mounts {
+		if mount.AlertsEnabled() || (disk.ReadOnly.Enabled && !mount.ReadOnly) {
+			return true
+		}
+	}
+	return false
+}
+
 func unmonitored(settings *config.Config) string {
-	monitored := make([]string, 0, 5)
+	monitored := make([]string, 0, 8)
 	monitored = append(monitored, "SSH logins")
+	if hasDiskAlerts(settings.Disk) {
+		monitored = append(monitored, "disk health")
+	}
+	if len(settings.Units.Watch) > 0 {
+		monitored = append(monitored, "systemd units")
+	}
 	if settings.OOM.Enabled {
 		monitored = append(monitored, "OOM kills")
 	}
@@ -128,6 +143,9 @@ func unmonitored(settings *config.Config) string {
 	}
 	if settings.NTP.Enabled {
 		monitored = append(monitored, "clock synchronization")
+	}
+	if settings.Reboot.Required.Enabled {
+		monitored = append(monitored, "pending reboots")
 	}
 	monitored = append(monitored, "the load average")
 

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
-	"time"
 )
 
 var errNoChannels = errors.New("at least one channel must be configured under channels")
@@ -156,44 +155,22 @@ func buildLoad(raw fileLoad) (LoadConfig, error) {
 		return LoadConfig{}, errors.New("load.threshold must be a positive number")
 	}
 
-	interval := defaultCheckInterval
-	if raw.CheckInterval != "" {
-		parsed, err := time.ParseDuration(raw.CheckInterval)
-		if err != nil {
-			return LoadConfig{}, fmt.Errorf("load.check_interval: %w", err)
-		}
-		if parsed < minCheckInterval {
-			return LoadConfig{}, fmt.Errorf("load.check_interval must be at least %s", minCheckInterval)
-		}
-		interval = parsed
+	interval, err := parseBoundedDuration(raw.CheckInterval, "load.check_interval", defaultCheckInterval, minCheckInterval, maxCheckInterval)
+	if err != nil {
+		return LoadConfig{}, err
 	}
-
-	cooldown := defaultLoadCooldown
-	if raw.Cooldown != "" {
-		parsed, err := time.ParseDuration(raw.Cooldown)
-		if err != nil {
-			return LoadConfig{}, fmt.Errorf("load.cooldown: %w", err)
-		}
-		if parsed < 0 {
-			return LoadConfig{}, errors.New("load.cooldown must not be negative")
-		}
-		cooldown = parsed
+	cooldown, err := parseBoundedDuration(raw.Cooldown, "load.cooldown", defaultLoadCooldown, 0, maxLoadCooldown)
+	if err != nil {
+		return LoadConfig{}, err
 	}
 
 	return LoadConfig{CheckInterval: interval, Cooldown: cooldown, Threshold: *raw.Threshold}, nil
 }
 
 func buildAudit(raw fileAudit) (AuditConfig, error) {
-	window := time.Duration(0)
-	if raw.RepeatWindow != "" {
-		parsed, err := time.ParseDuration(raw.RepeatWindow)
-		if err != nil {
-			return AuditConfig{}, fmt.Errorf("audit.repeat_window: %w", err)
-		}
-		if parsed < 0 {
-			return AuditConfig{}, errors.New("audit.repeat_window must not be negative")
-		}
-		window = parsed
+	window, err := parseBoundedDuration(raw.RepeatWindow, "audit.repeat_window", 0, 0, maxAuditRepeatWindow)
+	if err != nil {
+		return AuditConfig{}, err
 	}
 
 	rules, err := buildWhitelistRules(raw.Whitelist)

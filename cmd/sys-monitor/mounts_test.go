@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"strconv"
@@ -130,19 +131,86 @@ func TestHiddenMountsMessage(t *testing.T) {
 }
 
 func TestAnnounceHiddenMounts(t *testing.T) {
-	sender := newRecordingSender()
-	announceHiddenMounts(t.Context(), notify.NewDispatcher(notify.Routing{}, sender), "announce.example.org", []string{sandboxMountAt(1)}, func() time.Time {
+	fixedNow := func() time.Time {
 		return time.Date(2026, time.June, 1, 12, 0, 0, 0, time.UTC)
-	})
+	}
+	noWait := func(context.Context, time.Duration) bool { return true }
+
+	sender := newRecordingSender()
+	announceHiddenMounts(t.Context(), notify.NewDispatcher(notify.Routing{}, sender), "announce.example.org", []string{sandboxMountAt(1)}, fixedNow, noWait)
 	if message := sender.await(t); message.Title != "⚠ sys-monitor: announce.example.org" {
 		t.Fatalf("expected the hidden mounts alert to be delivered, got %+v", message)
 	}
 
 	logs := captureLogs(t)
+	var delays []time.Duration
+	var attemptedIDs []string
+	var attemptTimes []string
+	attempts := 0
+	flaky := &contextSender{onSend: func(_ context.Context, msg notify.Message) error {
+		attempts++
+		attemptedIDs = append(attemptedIDs, msg.ID)
+		attemptTimes = append(attemptTimes, msg.Body)
+		if attempts <= 2 {
+			return errChannelDown
+		}
+		return nil
+	}}
+	tick := 0
+	steppingNow := func() time.Time {
+		tick++
+		return time.Date(2026, time.June, 1, 12, 0, tick, 0, time.UTC)
+	}
+	announceHiddenMounts(t.Context(), notify.NewDispatcher(notify.Routing{}, flaky), "announce.example.org", []string{sandboxMountAt(1)}, steppingNow, func(_ context.Context, delay time.Duration) bool {
+		delays = append(delays, delay)
+		return true
+	})
+	if !strings.Contains(logs.String(), "hidden mounts alert cannot be delivered, retrying") {
+		t.Fatalf("expected the retry to be logged, got %q", logs.String())
+	}
+	if !slices.Equal(delays, []time.Duration{5 * time.Second, 10 * time.Second}) {
+		t.Fatalf("expected exponential backoff delays [5s 10s], got %v", delays)
+	}
+	if len(attemptedIDs) != 3 || attemptedIDs[0] == "" || attemptedIDs[0] != attemptedIDs[1] || attemptedIDs[1] != attemptedIDs[2] {
+		t.Fatalf("expected a stable non-empty message ID across retries, got %q", attemptedIDs)
+	}
+	if tick != 1 || attemptTimes[0] != attemptTimes[1] || attemptTimes[1] != attemptTimes[2] {
+		t.Fatalf("expected alert body and timestamp to stay anchored across retries, got tick=%d", tick)
+	}
+
 	sender.failures.Store(1)
-	announceHiddenMounts(t.Context(), notify.NewDispatcher(notify.Routing{}, sender), "announce.example.org", []string{sandboxMountAt(1)}, time.Now)
-	if !strings.Contains(logs.String(), "hidden mounts alert cannot be delivered") {
-		t.Fatalf("expected the failed alert to be logged, got %q", logs.String())
+	stopWaitCalls := 0
+	announceHiddenMounts(t.Context(), notify.NewDispatcher(notify.Routing{}, sender), "announce.example.org", []string{sandboxMountAt(1)}, fixedNow, func(context.Context, time.Duration) bool {
+		stopWaitCalls++
+		return false
+	})
+	if stopWaitCalls != 1 {
+		t.Fatalf("expected loop to stop when wait returns false, got %d calls", stopWaitCalls)
+	}
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	sender.failures.Store(1)
+	canceledWaitCalls := 0
+	announceHiddenMounts(canceled, notify.NewDispatcher(notify.Routing{}, sender), "announce.example.org", []string{sandboxMountAt(1)}, fixedNow, func(context.Context, time.Duration) bool {
+		canceledWaitCalls++
+		return true
+	})
+	if canceledWaitCalls != 0 {
+		t.Fatalf("expected canceled context to exit without waiting, got %d calls", canceledWaitCalls)
+	}
+}
+
+func TestDefaultWaitFor(t *testing.T) {
+	t.Parallel()
+
+	if !defaultWaitFor(t.Context(), time.Millisecond) {
+		t.Fatal("expected defaultWaitFor to return true when timer expires")
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if defaultWaitFor(canceled, time.Hour) {
+		t.Fatal("expected defaultWaitFor to return false when context is canceled")
 	}
 }
 

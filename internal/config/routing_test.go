@@ -147,6 +147,11 @@ func TestChannelsRejectsInvalidDefinitions(t *testing.T) {
 			channels: `"c1": {"type": "matrix", "url": "https://matrix.example.com", "room_id": "!room:matrix.example.com", "access_token": "syt_x", "topic": "x"}`,
 			wantErr:  `unknown field "topic"`,
 		},
+		{
+			name:     "ntfy topic exceeds max length",
+			channels: `"c1": {"type": "ntfy", "url": "https://ntfy.example.net", "topic": "` + strings.Repeat("t", maxNtfyTopicLength+1) + `"}`,
+			wantErr:  "channels.c1.topic must not exceed 64 characters",
+		},
 	}
 
 	for _, tc := range tests {
@@ -213,7 +218,12 @@ func TestRoutingRejectsInvalidRules(t *testing.T) {
 		{
 			name:    "escalation after below two",
 			routing: `"audit": {"channels": ["ch-a"], "escalate": {"after": 1, "window": "5m", "channels": ["ch-b"]}}`,
-			wantErr: "routing.audit.escalate.after must be at least 2",
+			wantErr: "routing.audit.escalate.after must be between 2 and 100",
+		},
+		{
+			name:    "escalation after above limit",
+			routing: `"audit": {"channels": ["ch-a"], "escalate": {"after": 101, "window": "5m", "channels": ["ch-b"]}}`,
+			wantErr: "routing.audit.escalate.after must be between 2 and 100",
 		},
 		{
 			name:    "escalation bad window",
@@ -223,7 +233,12 @@ func TestRoutingRejectsInvalidRules(t *testing.T) {
 		{
 			name:    "escalation zero window",
 			routing: `"default": {"channels": ["ch-a"], "escalate": {"after": 2, "window": "0s", "channels": ["ch-b"]}}`,
-			wantErr: "routing.default.escalate.window must be positive",
+			wantErr: "routing.default.escalate.window must be positive and at most 24h0m0s",
+		},
+		{
+			name:    "escalation window above limit",
+			routing: `"default": {"channels": ["ch-a"], "escalate": {"after": 2, "window": "25h", "channels": ["ch-b"]}}`,
+			wantErr: "routing.default.escalate.window must be positive and at most 24h0m0s",
 		},
 		{
 			name:    "escalation duplicates primary channel",

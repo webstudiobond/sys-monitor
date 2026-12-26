@@ -67,20 +67,20 @@ The package installs no config. Create `/etc/sys-monitor/config.json` for your h
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `server_name` | required | Host label placed in every alert title. |
+| `server_name` | required | Host label placed in every alert title (up to 128 characters). |
 | `load.threshold` | required | 1-minute load average above which the host is considered overloaded. |
-| `load.check_interval` | `25s` | How often the load average is sampled. Minimum `5s`. |
-| `load.cooldown` | `1m` | Minimum interval between load alerts. Doubles on consecutive alerts, up to 15 minutes. |
-| `audit.repeat_window` | `0s` | Window during which duplicate alerts for the same user, source IP, and key are suppressed. `0s` disables suppression. |
+| `load.check_interval` | `25s` | How often the load average is sampled. `5s`–`1h`. |
+| `load.cooldown` | `1m` | Minimum interval between load alerts. Doubles on consecutive alerts, up to 15 minutes. `0s`–`24h`. |
+| `audit.repeat_window` | `0s` | Window during which duplicate alerts for the same user, source IP, and key are suppressed. `0s`–`24h`; `0s` disables suppression. |
 | `audit.whitelist[]` | `[]` | Accepted logins that are never reported. Each rule requires at least one of `ip` (list of addresses or CIDRs) or `fingerprint` (list of `SHA256:…` digests), with an optional `user`. A login matches when the user, any listed IP, and any listed fingerprint match. Empty means every accepted login triggers an alert. |
 | `disk.mounts[]` | `/` | Mounts reported in the load alert with used space and inodes (up to 8). Each entry takes `path`, an optional `threshold_pct` (1–99) for used space, and an optional `inode_threshold_pct` (1–99) for used inodes; either enables alerts. A mount that is read-only by design takes `"read_only": true` and is left out of the read-only remount alerts. On filesystems that report no inode count, `inode_threshold_pct` is ignored and `config validate` prints a warning. |
-| `disk.check_interval` | `5m` | How often mount usage is measured. Minimum `1m`. |
-| `disk.cooldown` | `6h` | Re-alert interval while a mount stays above its threshold. Resets after usage drops at least 2 percentage points below the threshold. |
+| `disk.check_interval` | `5m` | How often mount usage is measured. `1m`–`24h`. |
+| `disk.cooldown` | `6h` | Re-alert interval while a mount stays above its threshold. Resets after usage drops at least 2 percentage points below the threshold. `0s`–`168h`. |
 | `disk.escalation_step_pct` | `5` | Percentage-point increase since the last alert that triggers a re-alert before cooldown expires. |
 | `disk.read_only.enabled` | `true` | Reports a configured mount whose filesystem turned read-only. |
 | `disk.read_only.check_interval` | `30s` | How often the superblock of every configured mount is inspected. `10s`–`1h`. |
 | `units.watch` | off | systemd units polled for the `failed` state. Up to 32 names; omit the `units` block to disable unit monitoring. |
-| `units.check_interval` | `1m` | How often watched units are polled. Minimum `15s`. |
+| `units.check_interval` | `1m` | How often watched units are polled. `15s`–`1h`. |
 | `units.restarts.enabled` | `true` | Reports watched services caught in a restart loop via `NRestarts`. |
 | `units.restarts.threshold` | `3` | Minimum number of restarts within `units.restarts.window` that triggers an alert. `2`–`100`. |
 | `units.restarts.window` | `15m` | Sliding window over which restarts are counted. `1m`–`24h`. |
@@ -123,7 +123,7 @@ Channels, keyed by name:
 | `channels.<name>.url` | `matrix`, `ntfy` | Base URL of the homeserver or ntfy server. |
 | `channels.<name>.room_id` | `matrix` | Target Matrix room ID (`!id` for room v12, or `!localpart:server`). |
 | `channels.<name>.access_token` | `matrix` | Access token sent as `Authorization: Bearer`. |
-| `channels.<name>.topic` | `ntfy` | Target ntfy topic. |
+| `channels.<name>.topic` | `ntfy` | Target ntfy topic (up to 64 characters). |
 | `channels.<name>.token` | `ntfy` | Bearer token for servers that require authentication. Optional. |
 | `channels.<name>.allow_insecure_http` | `matrix`, `ntfy` | Permits plain HTTP to non-loopback hosts. Optional, default `false`. |
 
@@ -134,8 +134,8 @@ Routing:
 | `routing.<category>` | Delivery rule for one category: `audit`, `load`, `disk`, `units`, `oom`, `storage`, `reboot`, `ntp`, `healthcheck`, or `default`. |
 | `routing.<category>.channels` | Primary destinations. Required, at least one. |
 | `routing.<category>.fallback` | Destinations tried only when every primary channel fails. Optional. |
-| `routing.<category>.escalate.after` | Number of alerts within `window` that triggers escalation. At least 2. |
-| `routing.<category>.escalate.window` | Period the alert count is measured over. |
+| `routing.<category>.escalate.after` | Number of alerts within `window` that triggers escalation. `2`–`100`. |
+| `routing.<category>.escalate.window` | Period the alert count is measured over (up to `24h`). |
 | `routing.<category>.escalate.channels` | Destinations added once escalation triggers. |
 
 A category without a rule follows `default`; without a `routing` block every channel receives every alert. `healthcheck` and `reboot` do not support `escalate`. `fallback` and `escalate.channels` must not overlap with `channels` or with each other.

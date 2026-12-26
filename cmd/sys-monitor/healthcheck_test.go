@@ -229,7 +229,7 @@ func TestSilentDaemonMessage(t *testing.T) {
 
 	never := silentDaemonMessage("srv", heartbeatStatus(errNoHeartbeat, time.Time{}, now), now, testConfig())
 	if never.Category != notify.CategoryHealthcheck || never.Title != "⚠ sys-monitor: srv" ||
-		never.Body != "Alert Time: 2026-03-04 05:06:07\n\nThe monitoring daemon has never reported a heartbeat.\nSSH logins, OOM kills, storage errors, and the load average are not monitored until it is back." {
+		never.Body != "Alert Time: 2026-03-04 05:06:07\n\nThe monitoring daemon has never reported a heartbeat.\nSSH logins, disk health, OOM kills, storage errors, and the load average are not monitored until it is back." {
 		t.Fatalf("unexpected message %q:\n%s", never.Title, never.Body)
 	}
 
@@ -261,7 +261,7 @@ func TestUnreadableStateMessage(t *testing.T) {
 			name:     "plain cause",
 			cause:    errors.New("corrupt json"),
 			settings: testConfig(),
-			want:     "Alert Time: 2026-03-04 05:06:07\n\nThe monitoring daemon state cannot be read: corrupt json.\nSSH logins, OOM kills, storage errors, and the load average may not be monitored properly until it is checked.",
+			want:     "Alert Time: 2026-03-04 05:06:07\n\nThe monitoring daemon state cannot be read: corrupt json.\nSSH logins, disk health, OOM kills, storage errors, and the load average may not be monitored properly until it is checked.",
 		},
 		{
 			name:     "nil cause",
@@ -300,11 +300,27 @@ func TestUnmonitoredListsTheEnabledMonitors(t *testing.T) {
 	tests := []struct {
 		name    string
 		want    string
+		units   []string
+		disk    config.DiskConfig
 		oom     bool
 		storage bool
 		ntp     bool
+		pending bool
 	}{
-		{name: "all optional monitors", oom: true, storage: true, ntp: true, want: "SSH logins, OOM kills, storage errors, clock synchronization, and the load average"},
+		{
+			name:    "all optional monitors",
+			disk:    config.DiskConfig{Mounts: []config.DiskMountConfig{{Path: "/", ThresholdPct: 85}}},
+			units:   []string{"ssh.service"},
+			oom:     true,
+			storage: true,
+			ntp:     true,
+			pending: true,
+			want:    "SSH logins, disk health, systemd units, OOM kills, storage errors, clock synchronization, pending reboots, and the load average",
+		},
+		{name: "disk via read-only monitor", disk: config.DiskConfig{Mounts: []config.DiskMountConfig{{Path: "/"}}, ReadOnly: config.ReadOnlyConfig{Enabled: true}}, want: "SSH logins, disk health, and the load average"},
+		{name: "display-only read-only mount ignored", disk: config.DiskConfig{Mounts: []config.DiskMountConfig{{Path: "/mnt/ro", ReadOnly: true}}, ReadOnly: config.ReadOnlyConfig{Enabled: true}}, want: "SSH logins and the load average"},
+		{name: "units alone", units: []string{"cron.service"}, want: "SSH logins, systemd units, and the load average"},
+		{name: "pending reboots alone", pending: true, want: "SSH logins, pending reboots, and the load average"},
 		{name: "kernel monitors", oom: true, storage: true, want: "SSH logins, OOM kills, storage errors, and the load average"},
 		{name: "OOM kills alone", oom: true, want: "SSH logins, OOM kills, and the load average"},
 		{name: "storage errors alone", storage: true, want: "SSH logins, storage errors, and the load average"},
@@ -317,9 +333,12 @@ func TestUnmonitoredListsTheEnabledMonitors(t *testing.T) {
 			t.Parallel()
 
 			settings := &config.Config{
+				Disk:    tc.disk,
+				Units:   config.UnitsConfig{Watch: tc.units},
 				OOM:     config.OOMConfig{Enabled: tc.oom},
 				Storage: config.StorageConfig{Enabled: tc.storage},
 				NTP:     config.NTPConfig{Enabled: tc.ntp},
+				Reboot:  config.RebootConfig{Required: config.RebootRequiredConfig{Enabled: tc.pending}},
 			}
 			if got := unmonitored(settings); got != tc.want {
 				t.Fatalf("expected %q, got %q", tc.want, got)

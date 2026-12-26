@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -9,8 +10,15 @@ import (
 	"time"
 
 	"github.com/webstudiobond/sys-monitor/internal/config"
+	"github.com/webstudiobond/sys-monitor/internal/journal"
 	"github.com/webstudiobond/sys-monitor/internal/notify"
 	"github.com/webstudiobond/sys-monitor/internal/printable"
+)
+
+const (
+	hiddenMountsRetryBase = 5 * time.Second
+	hiddenMountsMaxShift  = 6
+	hiddenMountsMaxDelay  = 5 * time.Minute
 )
 
 func mountPaths(disk config.DiskConfig) []string {
@@ -46,9 +54,33 @@ func withoutMounts(disk config.DiskConfig, hidden []string) config.DiskConfig {
 	return disk
 }
 
-func announceHiddenMounts(ctx context.Context, dispatcher notify.Notifier, server string, hidden []string, now func() time.Time) {
-	if err := dispatcher.Send(ctx, hiddenMountsMessage(server, hidden, now())); err != nil {
-		slog.Error("hidden mounts alert cannot be delivered", "error", err)
+func defaultWaitFor(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func announceHiddenMounts(ctx context.Context, dispatcher notify.Notifier, server string, hidden []string, now func() time.Time, wait func(context.Context, time.Duration) bool) {
+	message := hiddenMountsMessage(server, hidden, now())
+	message.ID = rand.Text()
+	for attempts := 1; ; attempts++ {
+		err := dispatcher.Send(ctx, message)
+		if err == nil {
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		delay := journal.Backoff(hiddenMountsRetryBase, attempts, hiddenMountsMaxShift, hiddenMountsMaxDelay)
+		slog.Error("hidden mounts alert cannot be delivered, retrying", "error", err, "attempt", attempts, "delay", delay)
+		if !wait(ctx, delay) {
+			return
+		}
 	}
 }
 

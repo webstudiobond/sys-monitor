@@ -131,6 +131,9 @@ func parseWhitelistFingerprint(raw string) (string, error) {
 func parseWhitelistPrefix(raw string) (netip.Prefix, error) {
 	addr, addrErr := netip.ParseAddr(raw)
 	if addrErr == nil {
+		if err := rejectIPv6Zone(addr); err != nil {
+			return netip.Prefix{}, err
+		}
 		addr = addr.Unmap()
 		return netip.PrefixFrom(addr, addr.BitLen()), nil
 	}

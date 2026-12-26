@@ -297,6 +297,12 @@ func TestLoadFileRejectsInvalidInput(t *testing.T) {
 			new:     "\"srv;01\",\n  \"load\"",
 			wantErr: "server_name may contain only",
 		},
+		{
+			name:    "server name exceeds max length",
+			old:     `"srv-example-01"`,
+			new:     `"` + strings.Repeat("s", maxServerNameLength+1) + `"`,
+			wantErr: "server_name must not exceed 128 characters",
+		},
 		{name: "missing threshold", old: ",\n    \"threshold\": 3.5", new: "", wantErr: "load.threshold"},
 		{
 			name:    "zero threshold",
@@ -312,7 +318,8 @@ func TestLoadFileRejectsInvalidInput(t *testing.T) {
 		},
 		{name: "bad interval", old: `"check_interval": "40s"`, new: `"check_interval": "soon"`, wantErr: "load.check_interval: time:"},
 		{name: "bad repeat window", old: `"repeat_window": "10m"`, new: `"repeat_window": "later"`, wantErr: "audit.repeat_window: time:"},
-		{name: "negative repeat window", old: `"repeat_window": "10m",`, new: `"repeat_window": "-1m",`, wantErr: "must not be negative"},
+		{name: "negative repeat window", old: `"repeat_window": "10m",`, new: `"repeat_window": "-1m",`, wantErr: "audit.repeat_window must be between 0s and 24h0m0s"},
+		{name: "repeat window too long", old: `"repeat_window": "10m",`, new: `"repeat_window": "25h",`, wantErr: "audit.repeat_window must be between 0s and 24h0m0s"},
 		{name: "bad address", old: "\"whitelist\": [\n", new: "\"whitelist\": [{\"ip\": [\"999.1.1.1\"]},\n", wantErr: "ip[0] must be an address or a CIDR prefix"},
 		{
 			name:    "prefix with host bits",
@@ -413,7 +420,8 @@ func TestLoadFileCooldown(t *testing.T) {
 		{name: "explicit cooldown", cooldown: "3m", want: 3 * time.Minute},
 		{name: "disabled cooldown", cooldown: "0s", want: 0},
 		{name: "bad cooldown", cooldown: "soon", wantErr: "load.cooldown: time:"},
-		{name: "negative cooldown", cooldown: "-10s", wantErr: "load.cooldown must not be negative"},
+		{name: "negative cooldown", cooldown: "-10s", wantErr: "load.cooldown must be between 0s and 24h0m0s"},
+		{name: "load cooldown above limit", cooldown: "25h", wantErr: "load.cooldown must be between 0s and 24h0m0s"},
 	}
 
 	for _, tc := range tests {
@@ -451,6 +459,7 @@ func TestLoadFileCheckInterval(t *testing.T) {
 	}{
 		{name: "minimum allowed interval", interval: "5s", want: 5 * time.Second},
 		{name: "bad interval", interval: "soon", wantErr: "load.check_interval: time:"},
+		{name: "interval too long", interval: "2h", wantErr: "load.check_interval must be between 5s and 1h0m0s"},
 	}
 
 	for _, tc := range tests {
@@ -481,8 +490,8 @@ func TestLoadFileCheckInterval(t *testing.T) {
 
 			body := mutateConfig(t, `"check_interval": "40s"`, `"check_interval": "`+raw+`"`)
 			_, err := loadFromDir(t.Context(), writeTrustedConfig(t, body))
-			if err == nil || !strings.Contains(err.Error(), "load.check_interval must be at least 5s") {
-				t.Fatalf("expected minimum interval error for %q, got %v", raw, err)
+			if err == nil || !strings.Contains(err.Error(), "load.check_interval must be between 5s and 1h0m0s") {
+				t.Fatalf("expected interval range error for %q, got %v", raw, err)
 			}
 		})
 	}

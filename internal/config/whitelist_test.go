@@ -67,6 +67,7 @@ func TestParseWhitelistRule(t *testing.T) {
 		{name: "md5 fingerprint", raw: fileWhitelist{Fingerprint: []string{"MD5:aa:bb"}}, wantErr: "fingerprint[0] must be a SHA256 digest"},
 		{name: "short fingerprint", raw: fileWhitelist{Fingerprint: []string{truncatedFingerprint("short key")}}, wantErr: "fingerprint[0] must be a SHA256 digest"},
 		{name: "malformed address", raw: fileWhitelist{IP: []string{"999.1.1.1"}}, wantErr: "ip[0] must be an address or a CIDR prefix"},
+		{name: "ipv6 address with zone", raw: fileWhitelist{IP: []string{"fe80::1%eth0"}}, wantErr: "must not include an IPv6 zone"},
 		{name: "prefix with host bits", raw: fileWhitelist{IP: []string{"192.0.2.9/24"}}, wantErr: "ip[0] must not contain host bits"},
 		{name: "invalid second network names its position", raw: fileWhitelist{IP: []string{"203.0.113.60", "elsewhere"}}, wantErr: "ip[1] must be an address"},
 	}
