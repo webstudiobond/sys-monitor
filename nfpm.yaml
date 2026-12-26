@@ -17,6 +17,7 @@ deb:
 depends:
   - systemd
   - passwd
+  - ca-certificates
 
 contents:
   - src: ./sys-monitor

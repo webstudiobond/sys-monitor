@@ -33,7 +33,7 @@ cleanup() {
   "")
     ;;
   *)
-    rm -f "${REPO_APT_CONF}"
+    rm -f -- "${REPO_APT_CONF}"
     REPO_APT_CONF=""
     ;;
   esac
@@ -48,8 +48,21 @@ cleanup() {
     *)
       ;;
     esac
-    rm -rf "${REPO_GNUPGHOME}"
+    rm -rf -- "${REPO_GNUPGHOME}"
     REPO_GNUPGHOME=""
+    ;;
+  esac
+}
+
+abspath() {
+  local raw_path
+  raw_path="${1}"
+  case "${raw_path}" in
+  /*)
+    printf "%s" "${raw_path}"
+    ;;
+  *)
+    printf "%s/%s" "${PWD}" "${raw_path}"
     ;;
   esac
 }
@@ -85,6 +98,7 @@ check_dependencies() {
 
 setup_gpg_home() {
   REPO_GNUPGHOME="$(mktemp -d)" || die "Failed to create temporary GPG directory"
+  REPO_GNUPGHOME="$(abspath "${REPO_GNUPGHOME}")"
   chmod 0700 "${REPO_GNUPGHOME}"
   export GNUPGHOME="${REPO_GNUPGHOME}"
   trap cleanup EXIT INT TERM ERR
@@ -128,8 +142,35 @@ rotate_packages() {
     ;;
   *)
     printf "%s\n" "${files_to_delete}" | while IFS= read -r file_path; do
-      test -z "${file_path}" || rm -f "${file_path}"
+      test -z "${file_path}" || rm -f -- "${file_path}"
     done
+    ;;
+  esac
+}
+
+copy_deb_packages() {
+  local source_dir
+  local target_dir
+  local require_non_empty
+  source_dir="${1}"
+  target_dir="${2}"
+  require_non_empty="${3}"
+
+  local count
+  local deb_file
+  count=0
+  for deb_file in "${source_dir}"/*.deb; do
+    if test -f "${deb_file}" && ! test -L "${deb_file}"; then
+      cp -- "${deb_file}" "${target_dir}/" || die "Failed to copy package: ${deb_file}"
+      count=$((count + 1))
+    fi
+  done
+
+  case "${require_non_empty}:${count}" in
+  yes:0)
+    die "No .deb packages found in: ${source_dir}"
+    ;;
+  *)
     ;;
   esac
 }
@@ -152,7 +193,7 @@ generate_deb_repo() {
   *)
     case "$(test -d "${existing_repo_dir}/deb/pool/main" && printf "yes" || printf "no")" in
     yes)
-      find "${existing_repo_dir}/deb/pool/main" -maxdepth 1 -type f -name "*.deb" -exec cp {} "${pool_dir}/" \; 2>/dev/null || true
+      copy_deb_packages "${existing_repo_dir}/deb/pool/main" "${pool_dir}" "no"
       ;;
     *)
       ;;
@@ -160,7 +201,7 @@ generate_deb_repo() {
     ;;
   esac
 
-  find "${new_packages_dir}" -maxdepth 1 -type f -name "*.deb" -exec cp {} "${pool_dir}/" \; 2>/dev/null || true
+  copy_deb_packages "${new_packages_dir}" "${pool_dir}" "yes"
 
   rotate_packages "${pool_dir}" "*_amd64.deb"
   rotate_packages "${pool_dir}" "*_arm64.deb"
@@ -172,13 +213,14 @@ generate_deb_repo() {
     local binary_dir
     binary_dir="${deb_root}/dists/${SUITE_NAME}/${COMPONENTS_NAME}/binary-${arch}"
     mkdir -p "${binary_dir}"
-    (cd "${deb_root}" && dpkg-scanpackages --arch "${arch}" pool/main /dev/null) >"${binary_dir}/Packages" || die "Failed to scan deb packages for ${arch}"
+    (cd "${deb_root}" && dpkg-scanpackages -m --arch "${arch}" pool/main /dev/null) >"${binary_dir}/Packages" || die "Failed to scan deb packages for ${arch}"
     gzip -9nc "${binary_dir}/Packages" >"${binary_dir}/Packages.gz" || die "Failed to compress Packages index for ${arch}"
   done
 
   local dist_dir
   dist_dir="${deb_root}/dists/${SUITE_NAME}"
   REPO_APT_CONF="$(mktemp)" || die "Failed to create temporary apt-ftparchive config"
+  REPO_APT_CONF="$(abspath "${REPO_APT_CONF}")"
 
   printf "APT::FTPArchive::Release::Origin \"%s\";\nAPT::FTPArchive::Release::Label \"%s\";\nAPT::FTPArchive::Release::Suite \"%s\";\nAPT::FTPArchive::Release::Codename \"%s\";\nAPT::FTPArchive::Release::Architectures \"%s\";\nAPT::FTPArchive::Release::Components \"%s\";\nAPT::FTPArchive::Release::Description \"%s\";\n" \
     "${ORIGIN_NAME}" \
@@ -190,7 +232,7 @@ generate_deb_repo() {
     "${DESCRIPTION_NAME}" >"${REPO_APT_CONF}"
 
   (cd "${dist_dir}" && apt-ftparchive -c "${REPO_APT_CONF}" release . >Release) || die "Failed to generate Release file"
-  rm -f "${REPO_APT_CONF}"
+  rm -f -- "${REPO_APT_CONF}"
   REPO_APT_CONF=""
 
   sign_detached "${dist_dir}/Release" "${dist_dir}/Release.gpg"

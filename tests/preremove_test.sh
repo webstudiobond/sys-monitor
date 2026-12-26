@@ -95,7 +95,15 @@ test_preremove_remove_stops_and_disables_units() {
   (
     systemctl() {
       printf '%s\n' "$*" >>"${log}"
-      return 0
+      case "${1:-}" in
+      is-active)
+        printf 'active\n'
+        return 0
+        ;;
+      *)
+        return 0
+        ;;
+      esac
     }
     SYSTEMD_RUN_DIR="${tmp_run}" main remove
     systemctl >/dev/null
@@ -103,8 +111,42 @@ test_preremove_remove_stops_and_disables_units() {
   assert_successful_code
   assert_file_contains "${log}" "stop sys-monitor-health.timer"
   assert_file_contains "${log}" "disable sys-monitor-health.timer"
+  assert_file_contains "${log}" "stop sys-monitor-health.service"
+  assert_file_not_contains "${log}" "disable sys-monitor-health.service"
   assert_file_contains "${log}" "stop sys-monitor.service"
   assert_file_contains "${log}" "disable sys-monitor.service"
+  rm -rf "${tmp_run}" "${log}"
+}
+
+test_preremove_remove_stops_activating_units() {
+  local tmp_run
+  local log
+  tmp_run="$(mktemp -d)"
+  log="$(mktemp)"
+  (
+    systemctl() {
+      printf '%s\n' "$*" >>"${log}"
+      case "${1:-}" in
+      is-active)
+        printf 'activating\n'
+        return 3
+        ;;
+      is-enabled)
+        return 1
+        ;;
+      *)
+        return 0
+        ;;
+      esac
+    }
+    SYSTEMD_RUN_DIR="${tmp_run}" main remove
+    systemctl >/dev/null
+  )
+  assert_successful_code
+  assert_file_contains "${log}" "stop sys-monitor-health.timer"
+  assert_file_contains "${log}" "stop sys-monitor-health.service"
+  assert_file_contains "${log}" "stop sys-monitor.service"
+  assert_file_not_contains "${log}" "disable"
   rm -rf "${tmp_run}" "${log}"
 }
 
@@ -117,7 +159,11 @@ test_preremove_remove_skips_inactive_units() {
     systemctl() {
       printf '%s\n' "$*" >>"${log}"
       case "${1:-}" in
-      is-active | is-enabled)
+      is-active)
+        printf 'inactive\n'
+        return 3
+        ;;
+      is-enabled)
         return 1
         ;;
       *)
@@ -129,7 +175,9 @@ test_preremove_remove_skips_inactive_units() {
     systemctl >/dev/null
   )
   assert_successful_code
-  assert_file_contains "${log}" "is-active --quiet sys-monitor-health.timer"
+  assert_file_contains "${log}" "is-active sys-monitor-health.timer"
+  assert_file_contains "${log}" "is-active sys-monitor-health.service"
+  assert_file_contains "${log}" "is-active sys-monitor.service"
   assert_file_contains "${log}" "is-enabled --quiet sys-monitor.service"
   assert_file_not_contains "${log}" "stop"
   assert_file_not_contains "${log}" "disable"
@@ -158,11 +206,16 @@ test_preremove_warns_when_units_survive_removal() {
   tmp_run="$(mktemp -d)"
   expected="Warning: sys-monitor-health.timer could not be stopped
 Warning: sys-monitor-health.timer could not be disabled
+Warning: sys-monitor-health.service could not be stopped
 Warning: sys-monitor.service could not be stopped
 Warning: sys-monitor.service could not be disabled"
   output="$(
     systemctl() {
       case "${1:-}" in
+      is-active)
+        printf 'active\n'
+        return 0
+        ;;
       stop | disable)
         return 1
         ;;

@@ -61,4 +61,4 @@ build-arm64:
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.AppVersion=$(VERSION)" -o sys-monitor ./cmd/sys-monitor
 
 clean:
-	rm -rf $(COVERAGE_DIR) .bashunit coverage.out coverage.html *.out sys-monitor release_assets dist
+	rm -rf $(COVERAGE_DIR) .bashunit coverage.out coverage.html *.out sys-monitor build_linux_amd64 build_linux_arm64 release_archives release_packages signed_repo

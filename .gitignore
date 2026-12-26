@@ -22,6 +22,6 @@ go.work.sum
 !README.md
 !.github/**/*.md
 
- *.txt
+*.txt
 
 /sys-monitor

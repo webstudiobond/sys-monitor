@@ -321,6 +321,9 @@ test_generate_repo_main_success() {
       return 0
     }
     dpkg-scanpackages() {
+      if test $# -gt 0; then
+        test "$1" = "-m" || return 1
+      fi
       printf "Package: sys-monitor\n"
       return 0
     }
@@ -490,6 +493,7 @@ test_generate_repo_trace() {
   local pkg_dir="${tmp_dir}/pkgs"
   local out_dir="${tmp_dir}/out"
   mkdir -p "${pkg_dir}" "${out_dir}"
+  touch "${pkg_dir}/sys-monitor_1.0.0_amd64.deb"
 
   (
     check_dependencies() {
@@ -552,6 +556,9 @@ test_generate_repo_relative_paths() {
       return 0
     }
     dpkg-scanpackages() {
+      if test $# -gt 0; then
+        test "$1" = "-m" || return 1
+      fi
       printf "Package: sys-monitor\n"
       return 0
     }
@@ -586,4 +593,117 @@ test_generate_repo_relative_paths() {
   assert_file_exists "${tmp_dir}/out/deb/dists/stable/InRelease"
 
   rm -rf "${tmp_dir}"
+}
+
+test_generate_repo_empty_new_packages_dir() {
+  local tmp_dir
+  tmp_dir="$(mktemp -d)"
+  local pkg_dir="${tmp_dir}/pkgs"
+  local out_dir="${tmp_dir}/out"
+  local external_file="${tmp_dir}/outside.deb"
+  mkdir -p "${pkg_dir}" "${out_dir}"
+  touch "${external_file}"
+  ln -s "${external_file}" "${pkg_dir}/sys-monitor_1.0.0_amd64.deb"
+
+  local exit_code
+  set +e
+  (
+    check_dependencies() {
+      return 0
+    }
+    import_gpg_key() {
+      return 0
+    }
+    main "${pkg_dir}" "${out_dir}"
+    check_dependencies >/dev/null
+    import_gpg_key >/dev/null
+  ) >/dev/null 2>&1
+  exit_code=$?
+  set -e
+  assert_equals "1" "${exit_code}"
+
+  rm -rf "${tmp_dir}"
+}
+
+test_generate_repo_copy_failure() {
+  local tmp_dir
+  tmp_dir="$(mktemp -d)"
+  local pkg_dir="${tmp_dir}/pkgs"
+  local out_dir="${tmp_dir}/out"
+  mkdir -p "${pkg_dir}" "${out_dir}"
+  touch "${pkg_dir}/sys-monitor_1.0.0_amd64.deb"
+
+  local exit_code
+  set +e
+  (
+    check_dependencies() {
+      return 0
+    }
+    import_gpg_key() {
+      return 0
+    }
+    cp() {
+      return 1
+    }
+    main "${pkg_dir}" "${out_dir}"
+    check_dependencies >/dev/null
+    import_gpg_key >/dev/null
+    cp >/dev/null
+  ) >/dev/null 2>&1
+  exit_code=$?
+  set -e
+  assert_equals "1" "${exit_code}"
+
+  rm -rf "${tmp_dir}"
+}
+
+test_generate_repo_empty_existing_pool_and_relative_tmpdir() {
+  local tmp_dir
+  tmp_dir="$(mktemp -d)"
+  mkdir -p "${tmp_dir}/pkgs" "${tmp_dir}/existing/deb/pool/main"
+  touch "${tmp_dir}/pkgs/sys-monitor_1.0.0_amd64.deb"
+
+  (
+    cd "${tmp_dir}"
+    export TMPDIR="."
+    check_dependencies() {
+      return 0
+    }
+    import_gpg_key() {
+      return 0
+    }
+    dpkg-scanpackages() {
+      printf "Package: sys-monitor\n"
+      return 0
+    }
+    apt-ftparchive() {
+      printf "Origin: webstudiobond\n"
+      return 0
+    }
+    sign_detached() {
+      touch "${2}"
+      return 0
+    }
+    sign_clearsign() {
+      touch "${2}"
+      return 0
+    }
+    main ./pkgs ./out ./existing
+    check_dependencies >/dev/null
+    import_gpg_key >/dev/null
+    dpkg-scanpackages >/dev/null
+    apt-ftparchive >/dev/null
+    sign_detached "" "${tmp_dir}/dummy_sig" >/dev/null
+    sign_clearsign "" "${tmp_dir}/dummy_clearsig" >/dev/null
+  )
+  assert_successful_code
+  assert_file_exists "${tmp_dir}/out/deb/dists/stable/Release"
+
+  rm -rf "${tmp_dir}"
+}
+
+test_generate_repo_abspath_relative() {
+  local result
+  result="$(abspath "relative/file.conf")"
+  assert_equals "${PWD}/relative/file.conf" "${result}"
 }

@@ -3,6 +3,7 @@ set -euo pipefail
 shopt -s inherit_errexit
 
 DAEMON_UNIT="sys-monitor.service"
+HEALTH_SERVICE="sys-monitor-health.service"
 HEALTH_TIMER="sys-monitor-health.timer"
 SYSTEMD_RUN_DIR="${SYSTEMD_RUN_DIR:-/run/systemd/system}"
 
@@ -39,12 +40,23 @@ check_systemd_active() {
   printf "%s" "${active}"
 }
 
-stop_and_disable_unit() {
+stop_unit() {
+  local unit
+  local state
+  unit="$1"
+  state="$(systemctl is-active "${unit}" 2>/dev/null || true)"
+  case "${state}" in
+  active | activating | reloading | deactivating)
+    systemctl stop "${unit}" >/dev/null 2>&1 || warn "${unit} could not be stopped"
+    ;;
+  *)
+    ;;
+  esac
+}
+
+disable_unit() {
   local unit
   unit="$1"
-  if systemctl is-active --quiet "${unit}" 2>/dev/null; then
-    systemctl stop "${unit}" >/dev/null 2>&1 || warn "${unit} could not be stopped"
-  fi
   if systemctl is-enabled --quiet "${unit}" 2>/dev/null; then
     systemctl disable "${unit}" >/dev/null 2>&1 || warn "${unit} could not be disabled"
   fi
@@ -55,8 +67,11 @@ stop_and_disable_all() {
   systemd_state="$(check_systemd_active)"
   case "${systemd_state}" in
   yes)
-    stop_and_disable_unit "${HEALTH_TIMER}"
-    stop_and_disable_unit "${DAEMON_UNIT}"
+    stop_unit "${HEALTH_TIMER}"
+    disable_unit "${HEALTH_TIMER}"
+    stop_unit "${HEALTH_SERVICE}"
+    stop_unit "${DAEMON_UNIT}"
+    disable_unit "${DAEMON_UNIT}"
     ;;
   *)
     ;;
