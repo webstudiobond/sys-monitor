@@ -278,6 +278,9 @@ func TestStoreValidatesTheRemainingFields(t *testing.T) {
 	if err := current.store(fieldUnixFDs, typeUint32, "", 1); err != nil || !current.unixFDs {
 		t.Fatalf("expected the file descriptors to be flagged, got %+v, %v", current, err)
 	}
+	if err := current.store(fieldUnixFDs, typeUint32, "", 0); err != nil || current.unixFDs {
+		t.Fatalf("expected zero file descriptors to stay clear, got %+v, %v", current, err)
+	}
 	if err := current.store(fieldSender, typeString, "sender", 0); err != nil {
 		t.Fatalf("expected a well-formed sender to pass, got %v", err)
 	}

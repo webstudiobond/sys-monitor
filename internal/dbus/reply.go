@@ -3,6 +3,7 @@ package dbus
 import (
 	"encoding/binary"
 	"fmt"
+	"strings"
 
 	"github.com/webstudiobond/sys-monitor/internal/printable"
 )
@@ -37,11 +38,11 @@ func describe(reply *message) string {
 }
 
 func replyText(reply *message, order binary.ByteOrder) string {
-	if reply.signature != "s" {
+	if !strings.HasPrefix(reply.signature, "s") {
 		return ""
 	}
-	text, err := decodeString(reply, order)
-	if err != nil {
+	text, offset, err := readString(order, reply.body, 0)
+	if err != nil || (len(reply.signature) == 1 && offset != len(reply.body)) {
 		return ""
 	}
 	return printable.Clip(text, maxErrorBytes)

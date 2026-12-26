@@ -88,7 +88,7 @@ func (m *message) store(code, kind byte, text string, number uint32) error {
 	case fieldSignature:
 		m.signature, err = typed(kind, typeSignature, text, code)
 	case fieldUnixFDs:
-		m.unixFDs, err = flagged(kind, code)
+		m.unixFDs, err = flagged(kind, number, code)
 	case fieldSender:
 		_, err = typed(kind, typeString, text, code)
 	case 0:
@@ -111,11 +111,12 @@ func counted(kind byte, number uint32, code byte) (uint32, error) {
 	return number, nil
 }
 
-func flagged(kind, code byte) (bool, error) {
-	if _, err := counted(kind, 0, code); err != nil {
+func flagged(kind byte, number uint32, code byte) (bool, error) {
+	count, err := counted(kind, number, code)
+	if err != nil {
 		return false, err
 	}
-	return true, nil
+	return count > 0, nil
 }
 
 func alignOffset(data []byte, offset, size int) (int, error) {

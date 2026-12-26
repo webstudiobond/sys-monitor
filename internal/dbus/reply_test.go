@@ -107,6 +107,18 @@ func TestSettleTurnsAnErrorReplyIntoAnError(t *testing.T) {
 			reply: &message{kind: errorReply, replySerial: 2, errorName: "\x1b[32m" + strings.Repeat("n", maxErrorBytes)},
 			want:  `\x1b[32m` + strings.Repeat("n", maxErrorBytes-8),
 		},
+		{
+			name: "with multiple arguments starting with a string",
+			reply: &message{kind: errorReply, replySerial: 2, errorName: "com.example.Multi", signature: "su",
+				body: appendUint32(padFrame(buildStrings(order, "first detail")), order, 42)},
+			want: "com.example.Multi: first detail",
+		},
+		{
+			name: "with trailing bytes on a single string error",
+			reply: &message{kind: errorReply, replySerial: 2, errorName: "com.example.Trailing", signature: "s",
+				body: append(buildStrings(order, "extra"), 0)},
+			want: "com.example.Trailing",
+		},
 	}
 
 	for _, tc := range tests {

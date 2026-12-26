@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 )
 
 const (
@@ -110,7 +111,7 @@ func encodeMethodCall(serial uint32, destination, path, iface, member, signature
 
 	bodyLength := len(body)
 	fieldsLength := len(fields)
-	if bodyLength > maxMessageBytes || fieldsLength > maxMessageBytes {
+	if bodyLength > maxMessageBytes || fieldsLength > maxMessageBytes || headerBytes+alignTo(fieldsLength, structAlignment)+bodyLength > maxMessageBytes {
 		return nil, fmt.Errorf("%w: the call to %s.%s has a %d byte header and a %d byte body, the limit is %d",
 			errTooLarge, iface, member, fieldsLength, bodyLength, maxMessageBytes)
 	}
@@ -137,6 +138,9 @@ func appendSignatureField(fields []byte, signature string) ([]byte, error) {
 }
 
 func appendString(data []byte, value string) ([]byte, error) {
+	if strings.IndexByte(value, 0) >= 0 {
+		return nil, fmt.Errorf("%w: a string holds a NUL byte", errMalformed)
+	}
 	length := len(value)
 	if length > maxMessageBytes {
 		return nil, fmt.Errorf("%w: a %d byte string exceeds the limit of %d bytes", errTooLarge, length, maxMessageBytes)

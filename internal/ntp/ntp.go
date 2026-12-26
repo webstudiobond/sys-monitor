@@ -43,6 +43,7 @@ type Status struct {
 type Monitor struct {
 	logger      *slog.Logger
 	query       func(context.Context) (Status, error)
+	clock       func() time.Time
 	undelivered *notify.Message
 	since       time.Time
 	nextAlert   time.Time
@@ -60,6 +61,7 @@ func NewMonitor(settings Settings) *Monitor {
 	return &Monitor{
 		logger:   slog.Default(),
 		query:    QueryStatus,
+		clock:    time.Now,
 		server:   settings.ServerName,
 		interval: settings.CheckInterval,
 		grace:    settings.Grace,
@@ -76,6 +78,7 @@ func (m *Monitor) Interval() time.Duration {
 // that cannot be queried is unknown rather than unsynchronized: nothing is alerted, and an open
 // episode keeps its gate until the query succeeds again.
 func (m *Monitor) Check(ctx context.Context, notifier notify.Notifier, now time.Time) {
+	started := m.clock()
 	status, err := m.query(ctx)
 	if err != nil {
 		m.recordUnknown(err)
@@ -83,6 +86,7 @@ func (m *Monitor) Check(ctx context.Context, notifier notify.Notifier, now time.
 	}
 	m.recordQueryable()
 
+	now = m.advance(now, started)
 	if status.Synchronized {
 		m.closeEpisode(now)
 		return
@@ -95,6 +99,13 @@ func (m *Monitor) Check(ctx context.Context, notifier notify.Notifier, now time.
 		return
 	}
 	m.report(ctx, notifier, status, now)
+}
+
+func (m *Monitor) advance(base, started time.Time) time.Time {
+	if elapsed := m.clock().Sub(started); elapsed > 0 {
+		return base.Add(elapsed)
+	}
+	return base
 }
 
 func (m *Monitor) recordUnknown(err error) {
@@ -135,6 +146,7 @@ func (m *Monitor) closeEpisode(now time.Time) {
 }
 
 func (m *Monitor) report(ctx context.Context, notifier notify.Notifier, status Status, now time.Time) {
+	started := m.clock()
 	message := m.undelivered
 	if message == nil {
 		built := unsynchronizedMessage(m.server, status, m.since, now, m.reports+1)
@@ -146,10 +158,11 @@ func (m *Monitor) report(ctx context.Context, notifier notify.Notifier, status S
 		return
 	}
 
+	delivered := m.advance(now, started)
 	m.undelivered = nil
 	m.reports++
-	m.logger.Warn("unsynchronized clock reported", "unsynchronized_for", now.Sub(m.since), "reports", m.reports)
-	m.scheduleNextAlert(now)
+	m.logger.Warn("unsynchronized clock reported", "unsynchronized_for", delivered.Sub(m.since), "reports", m.reports)
+	m.scheduleNextAlert(delivered)
 }
 
 func (m *Monitor) scheduleNextAlert(now time.Time) {
@@ -157,8 +170,13 @@ func (m *Monitor) scheduleNextAlert(now time.Time) {
 		m.nextAlert = time.Time{}
 		return
 	}
-	m.nextAlert = now.Add(m.wait)
-	m.wait = min(2*m.wait, maxCooldown)
+	wait := min(m.wait, maxCooldown)
+	m.nextAlert = now.Add(wait)
+	if wait >= maxCooldown/2 {
+		m.wait = maxCooldown
+		return
+	}
+	m.wait = 2 * wait
 }
 
 func unsynchronizedMessage(server string, status Status, since, now time.Time, reports int) notify.Message {

@@ -187,7 +187,7 @@ func (c *Conn) call(destination, path, iface, member, signature string, body []b
 		return nil, nil, fmt.Errorf("send %s.%s: %w", iface, member, err)
 	}
 
-	for range maxSkippedMessages {
+	for range maxSkippedMessages + 1 {
 		reply, order, err := readMessage(c.reader)
 		if err != nil {
 			return nil, nil, fmt.Errorf("receive the reply to %s.%s: %w", iface, member, err)

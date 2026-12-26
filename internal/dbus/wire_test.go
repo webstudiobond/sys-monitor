@@ -56,6 +56,12 @@ func TestEncodeStringsAlignsEveryValue(t *testing.T) {
 	if body, err = encodeStrings(); err != nil || len(body) != 0 {
 		t.Fatalf("expected no bytes without values, got %x, %v", body, err)
 	}
+	if _, err = encodeStrings("bad\x00value"); !errors.Is(err, errMalformed) {
+		t.Fatalf("expected embedded NUL in encodeStrings to be rejected, got %v", err)
+	}
+	if _, err = encodeMethodCall(1, "com.example.alpha", "/com/example/alpha\x00bad", "com.example.alpha", "Poke", "", nil); !errors.Is(err, errMalformed) {
+		t.Fatalf("expected embedded NUL in encodeMethodCall to be rejected, got %v", err)
+	}
 }
 
 func TestEncodeMethodCallMatchesTheReferenceEncoder(t *testing.T) {
@@ -142,6 +148,11 @@ func TestEncodeMethodCallRejectsValuesBeyondTheLimits(t *testing.T) {
 			name:    "a body beyond the message limit",
 			wantErr: "the call to com.example.alpha.Poke has a 90 byte header and a 16385 byte body, the limit is 16384",
 			body:    make([]byte, maxMessageBytes+1),
+		},
+		{
+			name:    "a combined header and body beyond the message limit",
+			wantErr: "the call to com.example.alpha.Poke has a 90 byte header and a 16352 byte body, the limit is 16384",
+			body:    make([]byte, maxMessageBytes-32),
 		},
 	}
 

@@ -1,7 +1,9 @@
 package ntp
 
 import (
+	"context"
 	"errors"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,8 +23,8 @@ func TestNewMonitorKeepsTheSettingsAndStartsAtRest(t *testing.T) {
 	if monitor.Interval() != 5*time.Minute || monitor.server != "gw.example.net" || monitor.grace != 10*time.Minute || monitor.cooldown != time.Hour {
 		t.Fatalf("expected the settings to be kept, got %+v", monitor)
 	}
-	if monitor.query == nil || monitor.logger == nil {
-		t.Fatal("expected the system bus query and the default logger to be wired")
+	if monitor.query == nil || monitor.logger == nil || monitor.clock == nil {
+		t.Fatal("expected the system bus query, clock, and default logger to be wired")
 	}
 	if !monitor.since.IsZero() || !monitor.nextAlert.IsZero() || monitor.wait != 0 || monitor.reports != 0 || monitor.undelivered != nil || monitor.unknown {
 		t.Fatalf("expected the monitor to start without an episode, got %+v", monitor)
@@ -280,5 +282,47 @@ func TestUnsynchronizedMessageDescribesTheEpisode(t *testing.T) {
 				t.Fatalf("expected every alert to carry its own identity, got %q and %q", first.ID, second.ID)
 			}
 		})
+	}
+}
+
+func TestCheckSchedulesCooldownFromDeliveryCompletion(t *testing.T) {
+	t.Parallel()
+
+	current := episodeStart
+	query := func(context.Context) (Status, error) {
+		current = current.Add(15 * time.Second)
+		return Status{NTPEnabled: true}, nil
+	}
+	monitor, notifier, _ := newMonitor(t, query, 0, time.Minute)
+	monitor.clock = func() time.Time { return current }
+	notifier.onSend = func() {
+		current = current.Add(90 * time.Second)
+	}
+
+	monitor.Check(t.Context(), notifier, episodeStart)
+	assertReports(t, notifier, 1)
+	wantNext := episodeStart.Add(2*time.Minute + 45*time.Second)
+	if !monitor.nextAlert.Equal(wantNext) {
+		t.Fatalf("expected next alert at %s, got %s", wantNext, monitor.nextAlert)
+	}
+
+	monitor.query = (&fakeQuery{status: Status{NTPEnabled: true}}).read
+	notifier.onSend = nil
+	monitor.Check(t.Context(), notifier, episodeStart.Add(time.Minute+45*time.Second))
+	assertReports(t, notifier, 1)
+
+	monitor.Check(t.Context(), notifier, wantNext)
+	assertReports(t, notifier, 2)
+}
+
+func TestScheduleNextAlertClampsHugeCooldownWithoutOverflow(t *testing.T) {
+	t.Parallel()
+
+	monitor, notifier, _ := newMonitor(t, (&fakeQuery{status: Status{NTPEnabled: true}}).read, 0, time.Duration(math.MaxInt64))
+	monitor.Check(t.Context(), notifier, episodeStart)
+
+	assertReports(t, notifier, 1)
+	if !monitor.nextAlert.Equal(episodeStart.Add(maxCooldown)) || monitor.wait != maxCooldown {
+		t.Fatalf("expected huge cooldown clamped to %s, got next=%s wait=%s", maxCooldown, monitor.nextAlert, monitor.wait)
 	}
 }

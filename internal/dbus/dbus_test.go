@@ -255,6 +255,24 @@ func TestBoolPropertyAcceptsBigEndianReplies(t *testing.T) {
 	}
 }
 
+func TestBoolPropertyAcceptsZeroUnixFDsHeader(t *testing.T) {
+	t.Parallel()
+
+	order := binary.LittleEndian
+	bus := newFakeBus()
+	bus.get = func(call *message) ([]byte, busAction) {
+		return buildMessage(methodReturn, replyFields(call.serial, "v", valueField(fieldUnixFDs, 0)), buildVariant(order, 1), order), busFrame
+	}
+	conn, stop := connectToBus(t, bus)
+
+	got, err := readProperty(conn, bus, "Synced")
+	stop()
+
+	if err != nil || !got {
+		t.Fatalf("expected a reply with UNIX_FDS=0 to succeed, got %v, %v", got, err)
+	}
+}
+
 func TestBoolPropertySurfacesAnErrorReply(t *testing.T) {
 	t.Parallel()
 
@@ -379,11 +397,11 @@ func TestBoolPropertySkipsSignalsBeforeTheReply(t *testing.T) {
 		signals int
 	}{
 		{name: "one signal", signals: 1},
-		{name: "one signal less than the limit", signals: maxSkippedMessages - 1},
+		{name: "as many signals as the limit allows", signals: maxSkippedMessages},
 		{
-			name:    "as many signals as the limit allows",
+			name:    "one signal beyond the limit",
 			wantErr: "more signals arrived before a reply than the limit allows",
-			signals: maxSkippedMessages,
+			signals: maxSkippedMessages + 1,
 		},
 	}
 

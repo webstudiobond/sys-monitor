@@ -12,13 +12,17 @@ import (
 )
 
 type recordedNotifier struct {
-	err   error
-	msgs  []notify.Message
-	calls int
+	err    error
+	onSend func()
+	msgs   []notify.Message
+	calls  int
 }
 
 func (n *recordedNotifier) Send(_ context.Context, message notify.Message) error {
 	n.calls++
+	if n.onSend != nil {
+		n.onSend()
+	}
 	if n.err != nil {
 		return n.err
 	}
@@ -72,6 +76,7 @@ func newMonitor(t *testing.T, query func(context.Context) (Status, error), grace
 	})
 	monitor.logger = slog.New(slog.NewTextHandler(logs, nil))
 	monitor.query = query
+	monitor.clock = func() time.Time { return episodeStart }
 	return monitor, &recordedNotifier{}, logs
 }
 
