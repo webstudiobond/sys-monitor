@@ -3,54 +3,116 @@ package notify
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"sync"
 	"time"
 )
 
-type escalationTracker struct {
-	events map[Category][]time.Time
-	mu     sync.Mutex
+var errEmptyRoute = errors.New("notification route configures no channels")
+
+type inflightEvent struct {
+	at time.Time
+	id uint64
 }
 
-func (t *escalationTracker) shouldEscalate(category Category, esc *Escalation, now time.Time) bool {
-	if esc == nil || esc.After < 2 || esc.Window <= 0 || len(esc.Channels) == 0 {
-		return false
+type escalationState struct {
+	committed []time.Time
+	inflight  []inflightEvent
+}
+
+type escalationTracker struct {
+	states map[Category]*escalationState
+	mu     sync.Mutex
+	nextID uint64
+}
+
+func escalationEnabled(esc *Escalation) bool {
+	return esc != nil && esc.After >= 2 && esc.Window > 0 && len(esc.Channels) > 0
+}
+
+func (t *escalationTracker) acquire(category Category, esc *Escalation, now time.Time) (escalate bool, ticket uint64) {
+	if !escalationEnabled(esc) {
+		return false, 0
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	active := pruneWindow(t.events[category], esc.Window, now)
-	if t.events != nil {
-		t.events[category] = active
+	state := t.stateFor(category)
+	anchor := latestTime(now, state.committed, state.inflight)
+	state.committed = pruneTimes(state.committed, esc.Window, anchor)
+
+	t.nextID++
+	id := t.nextID
+	state.inflight = append(state.inflight, inflightEvent{at: now, id: id})
+
+	activeInflight := 0
+	for _, item := range state.inflight {
+		if anchor.Sub(item.at) < esc.Window {
+			activeInflight++
+		}
 	}
-	return len(active)+1 >= esc.After
+	return len(state.committed)+activeInflight >= esc.After, id
 }
 
-func (t *escalationTracker) recordDelivered(category Category, esc *Escalation, now time.Time) {
-	if esc == nil || esc.After < 2 || esc.Window <= 0 || len(esc.Channels) == 0 {
+func (t *escalationTracker) release(category Category, esc *Escalation, id uint64, delivered bool) {
+	if id == 0 {
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if t.events == nil {
-		t.events = make(map[Category][]time.Time)
+	state := t.states[category]
+	idx := slices.IndexFunc(state.inflight, func(item inflightEvent) bool { return item.id == id })
+	at := state.inflight[idx].at
+	state.inflight = slices.Delete(state.inflight, idx, idx+1)
+	if !delivered {
+		return
 	}
-	active := pruneWindow(t.events[category], esc.Window, now)
-	active = append(active, now)
+	anchor := latestTime(at, state.committed, state.inflight)
+	active := pruneTimes(state.committed, esc.Window, anchor)
+	if anchor.Sub(at) < esc.Window {
+		active = append(active, at)
+		slices.SortFunc(active, time.Time.Compare)
+	}
 	if len(active) > esc.After {
 		active = slices.Clone(active[len(active)-esc.After:])
 	}
-	t.events[category] = active
+	state.committed = active
 }
 
-func pruneWindow(events []time.Time, window time.Duration, now time.Time) []time.Time {
+func (t *escalationTracker) stateFor(category Category) *escalationState {
+	if t.states == nil {
+		t.states = make(map[Category]*escalationState)
+	}
+	state := t.states[category]
+	if state == nil {
+		state = &escalationState{}
+		t.states[category] = state
+	}
+	return state
+}
+
+func latestTime(base time.Time, committed []time.Time, inflight []inflightEvent) time.Time {
+	latest := base
+	for _, ts := range committed {
+		if ts.After(latest) {
+			latest = ts
+		}
+	}
+	for _, item := range inflight {
+		if item.at.After(latest) {
+			latest = item.at
+		}
+	}
+	return latest
+}
+
+func pruneTimes(events []time.Time, window time.Duration, anchor time.Time) []time.Time {
 	kept := events[:0]
 	for _, ts := range events {
-		elapsed := now.Sub(ts)
-		if elapsed >= 0 && elapsed < window {
+		if anchor.Sub(ts) < window {
 			kept = append(kept, ts)
 		}
 	}
@@ -70,31 +132,46 @@ func (d *Dispatcher) Send(ctx context.Context, msg Message) error {
 	if route == nil {
 		return d.deliverTargets(ctx, msg, d.order)
 	}
+	if len(route.Channels) == 0 && len(route.Fallback) == 0 {
+		return errEmptyRoute
+	}
+
+	now := d.now()
+	escalate, ticket := d.escalation.acquire(msg.Category, route.Escalate, now)
+	committed := false
+	defer func() {
+		d.escalation.release(msg.Category, route.Escalate, ticket, committed)
+	}()
 
 	targets := slices.Clone(route.Channels)
-	if d.escalation.shouldEscalate(msg.Category, route.Escalate, d.now()) {
+	if escalate {
 		targets = appendUniqueChannels(targets, route.Escalate.Channels)
 	}
 
 	delivered, failed := d.sendPrimary(ctx, msg, route, targets)
 	if len(delivered) > 0 {
-		d.escalation.recordDelivered(msg.Category, route.Escalate, d.now())
+		committed = true
 		d.handlePartialFailure(msg, delivered, failed)
 		return nil
 	}
 
 	if len(route.Fallback) == 0 || ctx.Err() != nil {
+		if len(failed) == 0 {
+			return fmt.Errorf("notification delivery aborted: %w", ctx.Err())
+		}
 		return joinChannelErrors(failed)
 	}
 
-	slog.Warn("primary notification channels failed, trying fallback",
-		"category", msg.Category,
-		"failed", channelErrorNames(failed),
-		"fallback", route.Fallback,
-	)
+	if len(failed) > 0 {
+		slog.Warn("primary notification channels failed, trying fallback",
+			"category", msg.Category,
+			"failed", channelErrorNames(failed),
+			"fallback", route.Fallback,
+		)
+	}
 	fbDelivered, fbFailed := d.sendBatch(ctx, msg, route.Fallback)
 	if len(fbDelivered) > 0 {
-		d.escalation.recordDelivered(msg.Category, route.Escalate, d.now())
+		committed = true
 		d.handlePartialFailure(msg, fbDelivered, fbFailed)
 		return nil
 	}

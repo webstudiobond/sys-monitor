@@ -130,3 +130,17 @@ func TestNtfyRejectsUnparsableEndpoint(t *testing.T) {
 		t.Fatalf("expected no request for an unparsable endpoint, got %+v", requests)
 	}
 }
+
+func TestNtfyPathEscapesTopic(t *testing.T) {
+	t.Parallel()
+
+	recorder := newRecorder()
+	sender := NewNtfy(recorder.client(), "ntfy-topic", "https://ntfy.example.net", "team/ops?v1", "")
+	if err := sender.Send(t.Context(), Message{Title: "T", Body: "b"}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	req := recorder.recorded()[0]
+	if req.path != "/team%2Fops%3Fv1" || req.query != "" {
+		t.Fatalf("expected topic to stay in one escaped path segment, got path=%q query=%q", req.path, req.query)
+	}
+}

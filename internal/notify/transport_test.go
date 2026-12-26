@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
@@ -39,6 +40,74 @@ func TestNewHTTPClientHardening(t *testing.T) {
 	}
 	if tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion != tls.VersionTLS13 {
 		t.Fatalf("expected TLS 1.3 minimum version, got %+v", tr.TLSClientConfig)
+	}
+	if tr.Proxy == nil {
+		t.Fatal("expected Proxy function to be configured")
+	}
+}
+
+func failingProxyFromEnvironment(*http.Request) (*url.URL, error) {
+	return nil, errors.New("invalid proxy")
+}
+
+func TestProxyForRequestBypassesLoopbackHosts(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://proxy.example.com:8080")
+	t.Setenv("NO_PROXY", "")
+
+	tests := []struct {
+		name      string
+		rawURL    string
+		wantProxy string
+	}{
+		{name: "localhost", rawURL: "http://localhost:8080/alerts"},
+		{name: "localhost with trailing dot", rawURL: "http://localhost.:8080/alerts"},
+		{name: "subdomain of localhost with dot", rawURL: "http://sub.localhost.:8080/alerts"},
+		{name: "ipv4 loopback", rawURL: "http://127.0.0.1:8080/alerts"},
+		{name: "ipv6 loopback", rawURL: "http://[::1]:8080/alerts"},
+		{name: "external host uses proxy", rawURL: "http://notify.example.org:8080/alerts", wantProxy: "http://proxy.example.com:8080"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, tc.rawURL, http.NoBody)
+			if err != nil {
+				t.Fatalf("build request: %v", err)
+			}
+			got, err := proxyForRequest(req)
+			if err != nil {
+				t.Fatalf("proxyForRequest(%q): %v", tc.rawURL, err)
+			}
+			if tc.wantProxy == "" {
+				if got != nil {
+					t.Fatalf("expected nil proxy for %q, got %v", tc.rawURL, got)
+				}
+				return
+			}
+			if got == nil || got.String() != tc.wantProxy {
+				t.Fatalf("expected proxy %q for %q, got %v", tc.wantProxy, tc.rawURL, got)
+			}
+		})
+	}
+
+	previous := proxyFromEnvironment
+	t.Cleanup(func() { proxyFromEnvironment = previous })
+	proxyFromEnvironment = failingProxyFromEnvironment
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://notify.example.org:8080/alerts", http.NoBody)
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	if _, err := proxyForRequest(req); err == nil || !strings.Contains(err.Error(), "resolve proxy URL") || !strings.Contains(err.Error(), "invalid proxy") {
+		t.Fatalf("expected wrapped proxy error to propagate, got %v", err)
+	}
+}
+
+func TestStatusErrorSanitizesBody(t *testing.T) {
+	t.Parallel()
+
+	err := &statusError{code: http.StatusBadGateway, body: "  bad\x1b[31m\n\u202e\n  "}
+	want := `unexpected status 502: bad\x1b[31m\x0a\u202e`
+	if got := err.Error(); got != want {
+		t.Fatalf("expected %q, got %q", want, got)
 	}
 }
 
@@ -276,47 +345,59 @@ func TestParseRetryAfter(t *testing.T) {
 func TestExchangeHonorsRetryAfterWithinLimit(t *testing.T) {
 	t.Parallel()
 
-	recorder := newRecorder(http.StatusTooManyRequests, http.StatusOK)
-	recorder.retryAfter = []string{"2"}
-	var sleeps []time.Duration
-	tr := newTransport(recorder.client())
-	tr.sleep = func(_ context.Context, d time.Duration) error {
-		sleeps = append(sleeps, d)
-		return nil
-	}
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			t.Parallel()
 
-	if _, err := tr.exchange(t.Context(), probeRequest(t.Context(), "https://retry-ok.example.com")); err != nil {
-		t.Fatalf("expected retry to succeed, got %v", err)
-	}
-	if !slices.Equal(sleeps, []time.Duration{2 * time.Second}) {
-		t.Fatalf("expected sleep of [2s], got %v", sleeps)
-	}
-	if got := len(recorder.recorded()); got != 2 {
-		t.Fatalf("expected 2 requests, got %d", got)
+			recorder := newRecorder(status, http.StatusOK)
+			recorder.retryAfter = []string{"2"}
+			var sleeps []time.Duration
+			tr := newTransport(recorder.client())
+			tr.sleep = func(_ context.Context, d time.Duration) error {
+				sleeps = append(sleeps, d)
+				return nil
+			}
+
+			if _, err := tr.exchange(t.Context(), probeRequest(t.Context(), "https://retry-ok.example.com")); err != nil {
+				t.Fatalf("expected retry to succeed, got %v", err)
+			}
+			if !slices.Equal(sleeps, []time.Duration{2 * time.Second}) {
+				t.Fatalf("expected sleep of [2s], got %v", sleeps)
+			}
+			if got := len(recorder.recorded()); got != 2 {
+				t.Fatalf("expected 2 requests, got %d", got)
+			}
+		})
 	}
 }
 
 func TestExchangeAbortsImmediatelyWhenRetryAfterExceedsLimit(t *testing.T) {
 	t.Parallel()
 
-	recorder := newRecorder(http.StatusTooManyRequests, http.StatusOK)
-	recorder.retryAfter = []string{"60"}
-	var sleeps []time.Duration
-	tr := newTransport(recorder.client())
-	tr.sleep = func(_ context.Context, d time.Duration) error {
-		sleeps = append(sleeps, d)
-		return nil
-	}
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			t.Parallel()
 
-	_, err := tr.exchange(t.Context(), probeRequest(t.Context(), "https://retry-abort.example.org"))
-	if err == nil || !errors.Is(err, errRetryable) {
-		t.Fatalf("expected retryable error on oversized Retry-After, got %v", err)
-	}
-	if len(sleeps) != 0 {
-		t.Fatalf("expected no synchronous sleep, got %v", sleeps)
-	}
-	if got := len(recorder.recorded()); got != 1 {
-		t.Fatalf("expected immediate abort after 1 request, got %d", got)
+			recorder := newRecorder(status, http.StatusOK)
+			recorder.retryAfter = []string{"60"}
+			var sleeps []time.Duration
+			tr := newTransport(recorder.client())
+			tr.sleep = func(_ context.Context, d time.Duration) error {
+				sleeps = append(sleeps, d)
+				return nil
+			}
+
+			_, err := tr.exchange(t.Context(), probeRequest(t.Context(), "https://retry-abort.example.org"))
+			if err == nil || !errors.Is(err, errRetryable) {
+				t.Fatalf("expected retryable error on oversized Retry-After, got %v", err)
+			}
+			if len(sleeps) != 0 {
+				t.Fatalf("expected no synchronous sleep, got %v", sleeps)
+			}
+			if got := len(recorder.recorded()); got != 1 {
+				t.Fatalf("expected immediate abort after 1 request, got %d", got)
+			}
+		})
 	}
 }
 

@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"html"
 	"net/http"
+	"net/url"
 	"strings"
 	"unicode/utf16"
+
+	"github.com/webstudiobond/sys-monitor/internal/printable"
 )
 
 const (
@@ -47,7 +50,7 @@ func newTelegram(client *http.Client, name, apiBase, botToken, chatID string) *T
 	if name == "" {
 		name = "telegram"
 	}
-	return &Telegram{transport: newTransport(client), name: name, apiBase: apiBase, botToken: botToken, chatID: chatID}
+	return &Telegram{transport: newTransport(client), name: name, apiBase: strings.TrimRight(apiBase, "/"), botToken: botToken, chatID: chatID}
 }
 
 // Name returns the channel identifier.
@@ -134,7 +137,7 @@ func validateTelegramResponse(body []byte) error {
 	if reply.OK {
 		return nil
 	}
-	detail := strings.TrimSpace(reply.Description)
+	detail := printable.Clip(strings.TrimSpace(reply.Description), maxErrorResponseBody)
 	if detail == "" {
 		detail = "unknown error"
 	}
@@ -142,5 +145,5 @@ func validateTelegramResponse(body []byte) error {
 }
 
 func (t *Telegram) endpoint(apiMethod string) string {
-	return t.apiBase + "/bot" + t.botToken + "/" + apiMethod
+	return t.apiBase + "/bot" + url.PathEscape(t.botToken) + "/" + url.PathEscape(apiMethod)
 }

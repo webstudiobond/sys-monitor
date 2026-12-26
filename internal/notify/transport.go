@@ -10,9 +10,13 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/webstudiobond/sys-monitor/internal/printable"
 )
 
 const (
@@ -32,7 +36,10 @@ const (
 	maxIdleConnsPerHost    = 4
 )
 
-var errRetryable = errors.New("retryable failure")
+var (
+	errRetryable         = errors.New("retryable failure")
+	proxyFromEnvironment = http.ProxyFromEnvironment
+)
 
 func defaultRetryDelay(attempt int) time.Duration {
 	return time.Duration(attempt+1) * 200 * time.Millisecond
@@ -54,7 +61,7 @@ type statusError struct {
 }
 
 func (e *statusError) Error() string {
-	return fmt.Sprintf("unexpected status %d: %s", e.code, strings.TrimSpace(e.body))
+	return fmt.Sprintf("unexpected status %d: %s", e.code, printable.Clip(strings.TrimSpace(e.body), maxErrorResponseBody))
 }
 
 func rejectRedirect(*http.Request, []*http.Request) error {
@@ -71,7 +78,7 @@ func NewHTTPClient() *http.Client {
 		Timeout:       clientTimeout,
 		CheckRedirect: rejectRedirect,
 		Transport: &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
+			Proxy:                 proxyForRequest,
 			DialContext:           dialer.DialContext,
 			ForceAttemptHTTP2:     true,
 			MaxIdleConns:          maxIdleConns,
@@ -83,6 +90,25 @@ func NewHTTPClient() *http.Client {
 			TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS13},
 		},
 	}
+}
+
+func proxyForRequest(req *http.Request) (proxyURL *url.URL, err error) {
+	if req.URL == nil || !isLoopbackHost(req.URL.Hostname()) {
+		proxyURL, err = proxyFromEnvironment(req)
+		if err != nil {
+			return nil, fmt.Errorf("resolve proxy URL: %w", err)
+		}
+	}
+	return proxyURL, nil
+}
+
+func isLoopbackHost(host string) bool {
+	normalized := strings.ToLower(strings.TrimSuffix(host, "."))
+	if normalized == "localhost" || strings.HasSuffix(normalized, ".localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(normalized)
+	return err == nil && addr.Unmap().IsLoopback()
 }
 
 func newTransport(client *http.Client) *transport {
@@ -237,11 +263,10 @@ func successStatus(code int) bool {
 
 func statusFailure(code int, header http.Header, body []byte) error {
 	unexpected := &statusError{code: code, body: string(body)}
-	if code == http.StatusTooManyRequests {
+	if code == http.StatusTooManyRequests || code == http.StatusServiceUnavailable {
 		unexpected.retryAfter = parseRetryAfter(header.Get("Retry-After"), time.Now())
-		return retryable(unexpected)
 	}
-	if code >= http.StatusInternalServerError {
+	if code == http.StatusTooManyRequests || code >= http.StatusInternalServerError {
 		return retryable(unexpected)
 	}
 	return unexpected

@@ -409,6 +409,7 @@ func TestLimitedBufferText(t *testing.T) {
 		{name: "truncated output", write: "abcdef", want: "abcde ...(truncated)", limit: 5},
 		{name: "truncated whitespace", write: " \n content", want: "...(truncated)", limit: 2},
 		{name: "output grown by escaping", write: "\x1b\x1b\x1b", want: `\x1b ...(truncated)`, limit: 4},
+		{name: "escape crossing limit is omitted whole", write: "a\x1b", want: "a ...(truncated)", limit: 4},
 	}
 
 	for _, tc := range tests {

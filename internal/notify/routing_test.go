@@ -369,11 +369,81 @@ func TestEscalationTrackerKeepsTheLatestDeliveries(t *testing.T) {
 	tracker := &escalationTracker{}
 
 	for offset := range 4 {
-		tracker.recordDelivered(CategoryLoad, esc, base.Add(time.Duration(offset)*time.Minute))
+		_, ticket := tracker.acquire(CategoryLoad, esc, base.Add(time.Duration(offset)*time.Minute))
+		tracker.release(CategoryLoad, esc, ticket, true)
 	}
 
-	events := tracker.events[CategoryLoad]
+	events := tracker.states[CategoryLoad].committed
 	if len(events) != esc.After || !events[0].Equal(base.Add(2*time.Minute)) || !events[1].Equal(base.Add(3*time.Minute)) {
 		t.Fatalf("expected only the latest %d deliveries to be remembered, got %v", esc.After, events)
+	}
+}
+
+func TestDispatcherEscalatesConcurrentAlertsAndOutOfOrderCompletion(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, time.March, 4, 12, 0, 0, 0, time.UTC)
+	esc := &Escalation{After: 2, Window: 10 * time.Minute, Channels: []string{"on-call"}}
+	tracker := &escalationTracker{}
+
+	staleEsc, staleTicket := tracker.acquire(CategoryStorage, esc, base.Add(-15*time.Minute))
+	if staleEsc {
+		t.Fatal("expected stale first event not to escalate")
+	}
+	firstEsc, firstTicket := tracker.acquire(CategoryStorage, esc, base)
+	if firstEsc {
+		t.Fatal("expected first active event not to escalate alongside stale inflight event")
+	}
+	secondEsc, secondTicket := tracker.acquire(CategoryStorage, esc, base.Add(time.Second))
+	if !secondEsc {
+		t.Fatal("expected second concurrent active event to escalate while first is in flight")
+	}
+
+	tracker.release(CategoryStorage, esc, firstTicket, true)
+	tracker.release(CategoryStorage, esc, secondTicket, false)
+
+	lateStaleEsc, lateStaleTicket := tracker.acquire(CategoryStorage, esc, base.Add(-12*time.Minute))
+	if lateStaleEsc {
+		t.Fatal("expected stale event not to escalate against a single active delivery")
+	}
+	tracker.release(CategoryStorage, esc, lateStaleTicket, false)
+
+	thirdEsc, thirdTicket := tracker.acquire(CategoryStorage, esc, base.Add(2*time.Second))
+	if !thirdEsc {
+		t.Fatal("expected third active event to escalate against committed active delivery")
+	}
+	tracker.release(CategoryStorage, esc, thirdTicket, true)
+
+	middleEsc, middleTicket := tracker.acquire(CategoryStorage, esc, base.Add(time.Second))
+	if !middleEsc {
+		t.Fatal("expected out-of-order active event inside window to escalate")
+	}
+	tracker.release(CategoryStorage, esc, middleTicket, true)
+	tracker.release(CategoryStorage, esc, staleTicket, true)
+
+	committed := tracker.states[CategoryStorage].committed
+	if len(committed) != 2 || !committed[0].Equal(base.Add(time.Second)) || !committed[1].Equal(base.Add(2*time.Second)) {
+		t.Fatalf("expected out-of-order completion to keep the latest two active timestamps sorted, got %v", committed)
+	}
+}
+
+func TestDispatcherHandlesEmptyAndFallbackOnlyRoutes(t *testing.T) {
+	t.Parallel()
+
+	fb := &toggleSender{name: "fb"}
+	empty := NewDispatcher(Routing{Default: &Route{}}, fb)
+	if err := empty.Send(t.Context(), Message{Category: CategoryAudit, Title: "empty"}); !errors.Is(err, errEmptyRoute) {
+		t.Fatalf("expected errEmptyRoute for empty route, got %v", err)
+	}
+
+	fallbackOnly := NewDispatcher(Routing{Default: &Route{Fallback: []string{"fb"}}}, fb)
+	if err := fallbackOnly.Send(canceledContext(t), Message{Category: CategoryAudit, Title: "ended"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled for fallback-only route with canceled context, got %v", err)
+	}
+	if err := fallbackOnly.Send(t.Context(), Message{Category: CategoryAudit, Title: "recovered"}); err != nil {
+		t.Fatalf("expected fallback-only route to deliver, got %v", err)
+	}
+	if got := fb.messages(); len(got) != 1 || got[0].Title != "recovered" {
+		t.Fatalf("expected fallback delivery, got %+v", got)
 	}
 }

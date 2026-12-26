@@ -117,8 +117,9 @@ func redactLeafError(secret string, err error) (bool, error) {
 	var statusErr *statusError
 	if errors.As(err, &statusErr) && containsSecret(statusErr.body, secret) {
 		return true, &statusError{
-			code: statusErr.code,
-			body: maskSecret(statusErr.body, secret),
+			code:       statusErr.code,
+			retryAfter: statusErr.retryAfter,
+			body:       maskSecret(statusErr.body, secret),
 		}
 	}
 	msg := err.Error()
@@ -132,15 +133,85 @@ func containsSecret(text, secret string) bool {
 	if strings.Contains(text, secret) {
 		return true
 	}
-	escaped := url.QueryEscape(secret)
-	return escaped != secret && strings.Contains(text, escaped)
+	if !strings.Contains(text, "%") && !hasSpaceAndPlus(secret, text) {
+		return false
+	}
+	for i := range len(text) {
+		if encodedSpan(text[i:], secret) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func maskSecret(text, secret string) string {
 	masked := strings.ReplaceAll(text, secret, redactedPlaceholder)
-	escaped := url.QueryEscape(secret)
-	if escaped != secret {
-		masked = strings.ReplaceAll(masked, escaped, redactedPlaceholder)
+	if !strings.Contains(masked, "%") && !hasSpaceAndPlus(secret, masked) {
+		return masked
 	}
-	return masked
+	var out strings.Builder
+	copied := 0
+	for i := 0; i < len(masked); {
+		span := encodedSpan(masked[i:], secret)
+		if span == 0 {
+			i++
+			continue
+		}
+		if out.Cap() == 0 {
+			out.Grow(len(masked))
+		}
+		out.WriteString(masked[copied:i])
+		out.WriteString(redactedPlaceholder)
+		i += span
+		copied = i
+	}
+	if copied == 0 {
+		return masked
+	}
+	out.WriteString(masked[copied:])
+	return out.String()
+}
+
+func hasSpaceAndPlus(secret, text string) bool {
+	return strings.IndexByte(secret, ' ') >= 0 && strings.IndexByte(text, '+') >= 0
+}
+
+func encodedSpan(text, secret string) int {
+	pos := 0
+	for i := range len(secret) {
+		if pos >= len(text) {
+			return 0
+		}
+		ch := text[pos]
+		step := 1
+		switch {
+		case ch == '%' && pos+2 < len(text):
+			hi, okHi := unhex(text[pos+1])
+			lo, okLo := unhex(text[pos+2])
+			if okHi && okLo {
+				ch = hi<<4 | lo
+				step = 3
+			}
+		case ch == '+' && secret[i] == ' ':
+			ch = ' '
+		}
+		if ch != secret[i] {
+			return 0
+		}
+		pos += step
+	}
+	return pos
+}
+
+func unhex(b byte) (byte, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return b - '0', true
+	case b >= 'a' && b <= 'f':
+		return b - 'a' + 10, true
+	case b >= 'A' && b <= 'F':
+		return b - 'A' + 10, true
+	default:
+		return 0, false
+	}
 }

@@ -143,6 +143,7 @@ func TestTelegramRejectsNonOKOrInvalidJSONResponse(t *testing.T) {
 		wantErr string
 	}{
 		{name: "ok false with description", reply: `{"ok":false,"description":"Bad Request: chat not found"}`, wantErr: "Bad Request: chat not found"},
+		{name: "ok false with control characters", reply: "{\"ok\":false,\"description\":\"bad\\u001b[31m\\u202e\"}", wantErr: `bad\x1b[31m\u202e`},
 		{name: "ok false empty description", reply: `{"ok":false}`, wantErr: "unknown error"},
 		{name: "html proxy page", reply: `<html>502</html>`, wantErr: "decode telegram response"},
 		{name: "empty body", reply: ``, wantErr: "decode telegram response"},
@@ -234,6 +235,27 @@ func TestTelegramKeepsBotTokenOutOfErrors(t *testing.T) {
 	var link *url.Error
 	if !errors.As(err, &link) || strings.Contains(link.URL, fakeBotToken) {
 		t.Fatalf("expected a sanitized *url.Error, got %v", link)
+	}
+}
+
+func TestTelegramPathEscapesAndRedactsBotTokenWithSlash(t *testing.T) {
+	t.Parallel()
+
+	token := "100000002:tok/example"
+	recorder := newTelegramRecorder(http.StatusOK)
+	sender := newTelegram(recorder.client(), "tg-slash", "https://telegram.example.org/", token, "-100123")
+	if err := sender.Send(t.Context(), Message{Title: "T", Body: "b"}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := recorder.recorded()[0].path; got != "/bot100000002:tok%2Fexample/sendMessage" {
+		t.Fatalf("expected path-escaped token segment, got %q", got)
+	}
+
+	failing := newTelegram(&http.Client{Transport: &failingTransport{err: errors.New("network down")}}, "tg-slash", "https://telegram.example.org", token, "-100123")
+	err := failing.Send(t.Context(), Message{Title: "T", Body: "b"})
+	assertSecretMasked(t, err, token)
+	if strings.Contains(err.Error(), url.PathEscape(token)) {
+		t.Fatalf("expected escaped token to be redacted, got %v", err)
 	}
 }
 

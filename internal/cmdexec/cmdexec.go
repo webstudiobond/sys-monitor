@@ -124,15 +124,14 @@ func (b *limitedBuffer) text() string {
 }
 
 func clippedText(text string, dropped bool, limit int) string {
-	escaped := printable.Text(text)
-	if dropped || len(escaped) > limit {
-		clipped := printable.Clip(escaped, limit)
+	clipped, cut := printable.Cut(text, limit)
+	if dropped || cut {
 		if clipped == "" {
 			return strings.TrimSpace(truncatedSuffix)
 		}
 		return clipped + truncatedSuffix
 	}
-	return escaped
+	return clipped
 }
 
 func validateSpec(ctx context.Context, spec *Spec) error {

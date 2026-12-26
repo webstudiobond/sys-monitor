@@ -4,6 +4,7 @@ import (
 	"context"
 	"mime"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -60,7 +61,7 @@ func encodeHeader(value string) string {
 }
 
 func (n *Ntfy) topicURL() string {
-	return n.baseURL + "/" + n.topic
+	return n.baseURL + "/" + url.PathEscape(n.topic)
 }
 
 func (n *Ntfy) authorize(req *http.Request) {

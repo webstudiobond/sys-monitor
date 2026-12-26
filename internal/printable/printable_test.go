@@ -56,7 +56,8 @@ func TestClip(t *testing.T) {
 		{name: "cut before a multibyte rune", text: "a😀b", want: "a", limit: 2},
 		{name: "non positive limit keeps the text", text: "kept", want: "kept", limit: 0},
 		{name: "escapes are cut as written bytes", text: "\x1b[31m", want: `\x1b[3`, limit: 6},
-		{name: "an escape longer than the limit is cut", text: "\u202e", want: `\u20`, limit: 4},
+		{name: "escape crossing the limit is omitted", text: "a\x1b", want: "a", limit: 4},
+		{name: "an escape longer than the limit is omitted", text: "\u202e", want: "", limit: 4},
 	}
 
 	for _, tc := range tests {
@@ -65,6 +66,33 @@ func TestClip(t *testing.T) {
 
 			if got := Clip(tc.text, tc.limit); got != tc.want {
 				t.Fatalf("Clip(%q, %d) = %q, want %q", tc.text, tc.limit, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCutReportsTruncation(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		text      string
+		want      string
+		limit     int
+		truncated bool
+	}{
+		{name: "exact fit", text: "exact", want: "exact", limit: 5},
+		{name: "omits trailing escape", text: "ok\x1b", want: "ok", limit: 5, truncated: true},
+		{name: "non positive keeps full text", text: "all\x1b", want: `all\x1b`, limit: 0},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, truncated := Cut(tc.text, tc.limit)
+			if got != tc.want || truncated != tc.truncated {
+				t.Fatalf("Cut(%q, %d) = (%q, %t), want (%q, %t)", tc.text, tc.limit, got, truncated, tc.want, tc.truncated)
 			}
 		})
 	}

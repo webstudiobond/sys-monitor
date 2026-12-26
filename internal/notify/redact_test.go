@@ -95,11 +95,83 @@ func TestRedactSanitizesStatusError(t *testing.T) {
 func TestRedactMasksURLEscapedSecret(t *testing.T) {
 	t.Parallel()
 
-	escaped := url.QueryEscape(fakeBotToken)
-	err := redact(fakeBotToken, fmt.Errorf("query token=%s failed", escaped))
+	tests := []struct {
+		name string
+		mask string
+		text string
+		want string
+	}{
+		{
+			name: "uppercase QueryEscape",
+			mask: fakeBotToken,
+			text: "query token=" + url.QueryEscape(fakeBotToken) + " failed",
+			want: "query token=[redacted] failed",
+		},
+		{
+			name: "lowercase percent encoding",
+			mask: fakeBotToken,
+			text: "query token=" + strings.ReplaceAll(url.QueryEscape(fakeBotToken), "%3A", "%3a") + " failed",
+			want: "query token=[redacted] failed",
+		},
+		{
+			name: "PathEscape with colon and slash",
+			mask: "100:alpha/beta",
+			text: "path=/bot" + url.PathEscape("100:alpha/beta") + "/sendMessage",
+			want: "path=/bot[redacted]/sendMessage",
+		},
+		{
+			name: "raw secret containing percent",
+			mask: "tk%25secret",
+			text: "raw=tk%25secret failed",
+			want: "raw=[redacted] failed",
+		},
+		{
+			name: "encoded secret containing percent",
+			mask: "tk%25secret",
+			text: "encoded=" + url.QueryEscape("tk%25secret") + " failed",
+			want: "encoded=[redacted] failed",
+		},
+		{
+			name: "space encoded as plus",
+			mask: "tk space",
+			text: "plus=tk+space failed",
+			want: "plus=[redacted] failed",
+		},
+		{
+			name: "multiple encoded occurrences",
+			mask: "100:x/y",
+			text: "first=100%3ax%2fy second=100%3Ax%2Fy",
+			want: "first=[redacted] second=[redacted]",
+		},
+		{
+			name: "invalid percent sequence passes through",
+			mask: "101:x/y",
+			text: "unrelated=%zz value",
+			want: "unrelated=%zz value",
+		},
+		{
+			name: "truncated encoded prefix passes through",
+			mask: "102:x/y",
+			text: "tail=102%3a",
+			want: "tail=102%3a",
+		},
+		{
+			name: "raw secret with unrelated percent in message",
+			mask: "103:x/y",
+			text: "raw=103:x/y loss=50%20ok",
+			want: "raw=[redacted] loss=50%20ok",
+		},
+	}
 
-	if strings.Contains(err.Error(), escaped) || !strings.Contains(err.Error(), redactedPlaceholder) {
-		t.Fatalf("expected url-escaped secret to be masked, got %q", err.Error())
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := redact(tc.mask, errors.New(tc.text))
+			if got := err.Error(); got != tc.want {
+				t.Fatalf("expected %q, got %q", tc.want, got)
+			}
+		})
 	}
 }
 
